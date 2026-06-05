@@ -1,0 +1,3445 @@
+---
+title: "DMD kraken2 K2 standard database"
+author: Balázs Kakuk
+output:
+   html_document:
+      toc: TRUE
+      toc_depth: 3
+      toc_float: TRUE
+      number_sections: TRUE
+      df_print: kable
+      
+---
+
+```{css, echo=FALSE}
+    body .main-container {
+      max-width: 90% !important;
+      width: 90% !important;
+    }
+    body {
+      max-width: 90% !important;
+      margin-left: auto;
+      margin-right: auto;
+    }
+```
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = F, fig.align = 'center', fig.height = 10, fig.width = 30, warning = F, message = F, error = F)
+
+##
+##### Import libraries and functions
+library(tidyverse)
+library(ggpubr)
+library(factoextra)
+library(FactoMineR)
+library(ggrepel)
+library(phyloseq, quietly = T)
+library(DESeq2)
+library(data.table)
+library(ggsci)
+library(hrbrthemes)
+library(ggh4x)
+library(RColorBrewer)
+library(stringr); library(stringi)
+#library(Rsubread)
+library(purrr)
+library(data.table)
+library(reshape2)
+library(ComplexHeatmap)
+library(circlize)
+library(vegan)
+library(pairwiseAdonis)
+
+load_prev <- F 
+
+if ( load_prev ) {
+  
+  res.dir      <- 'DMD_WGS_SQM_R1.2'
+  load(paste0(res.dir,'.RData'))
+  
+}
+
+### Own functions
+misc.dir    <- 'C:/GitHub/Rlyeh/R'
+minitax.dir <- 'C:/GitHub/minitax/R'
+
+if (.Platform$OS.type!="windows") {
+
+  misc.dir  <- paste0('/mnt/', gsub(':', '/', tolower(gsub('/.*', '', misc.dir))),
+                      stri_replace_first_regex(misc.dir, '.*:\\/', '')
+  )
+
+  minitax.dir  <- paste0('/mnt/', gsub(':', '/', tolower(gsub('/.*', '', minitax.dir))),
+                         stri_replace_first_regex(minitax.dir, '.*:\\/', '')
+  )
+
+}
+
+for(f in list.files(misc.dir,    '*.R', full.names = T)) { try({source(f)}) }
+for(f in list.files(minitax.dir, '*.R', full.names = T)) { try({source(f)}) }
+
+bam.flags           <- fread(paste0(misc.dir, '/bam.flags.tsv'))
+gff_compare_classes <- fread(paste0(misc.dir, '/gff_compare.txt'))
+nproc <- 48
+
+#### ####
+
+
+##
+##### Metadata ####
+metadata     <- read.delim('metadata_DMD_202406.txt', sep = '\t')
+
+#metadata$sample_name <- metadata$sample_ID
+
+#metadata[, sample_ID := paste(sample_name, workflow, DB, sep = '_')]
+
+## filter for WGS ---- FOR NOW !!!
+
+## Age Groups
+metadata <- metadata %>%
+  mutate(age_groups_all_foodtype = case_when(
+    age.in.weeks >= 0 & age.in.weeks < 3.5 ~ "All_Ag1_breastmilk",
+    age.in.weeks >= 3.5 & age.in.weeks < 6 ~ "All_Ag2_breastmilk/complementary",
+    age.in.weeks >= 6 & age.in.weeks < 8 ~ "All_Ag3_transition_to_solid",
+    age.in.weeks >= 8 & age.in.weeks < 26 ~ "All_Ag4_solid_diet_halfyear",
+	  age.in.weeks >= 26 & age.in.weeks < 52 ~ "All_Ag5_solid_diet_oneyear",
+	  age.in.weeks >= 52 & age.in.weeks < 471 ~ "All_Ag6_solid_diet_after_oneyear",
+    TRUE ~ NA_character_  # Alapértelmezett érték, ha egyik feltétel sem teljesül
+  ))
+
+
+metadata$food_type   <- ifelse(str_detect(metadata$host.diet, 
+                  "Brit Care Grain Free Puppy Salmon & Potato \\+ breastmilk|Josera Family Plus \\+ breastmilk"), 
+                             "BreastMilk + CF", 
+                             ifelse(str_detect(metadata$host.diet, "breastmilk \\+ minced chicken breast"), 
+                                    "BreastMilk + BARF", 
+                                    ifelse(str_detect(metadata$host.diet, "BARF"), 
+                                           "BARF", 
+                                           ifelse(str_detect(metadata$host.diet, "breastmilk"), 
+                                                  "BreastMilk", 
+                                                  "CF"))))
+metadata$host.diet <- gsub("Euphausia Superba", "ES", metadata$host.diet)
+metadata$host.diet <- gsub("Rosa Canina", "RC", metadata$host.diet)
+metadata$host.diet <- gsub("Spirulina Platensis", "SP", metadata$host.diet)
+
+
+# add group var V1
+setDT(metadata)
+metadata[, age.in.months := round(age.in.days / 30, 0)]
+metadata[, group := .GRP, by=.(Litter, host.diet, dog_alias)]
+metadata[, group := seq_along(age.in.months), by=.(Litter, host_diet_alias, dog_alias, group)]
+
+# add group var V2
+metadata[, group := .GRP, by=.(Litter, age_groups_all_foodtype, dog_alias)]
+
+#
+metadata[, .N, group]
+
+# Add row and column var for plot
+metadata[, row.var := "1"]
+metadata[, col.var := "1"]
+
+metadata[, sample := sample_ID]
+
+setDF(metadata)
+
+
+metadata <- metadata[, -4]
+
+
+#metafilt <- metadata[metadata$library.screening.strategy != 'AMPLICON',]
+
+metafilt <- metadata
+
+metafilt[metafilt$library.screening.strategy == 'AMPLICON', 'sample_ID'] <- 
+  paste0(metafilt[metafilt$library.screening.strategy == 'AMPLICON', 'sample_ID'], '_ONT_16S')
+
+
+metafilt[metafilt$library.screening.strategy != 'AMPLICON', 'sample_ID'] <- 
+  paste0(metafilt[metafilt$library.screening.strategy != 'AMPLICON', 'sample_ID'], '_WGS')
+
+
+
+rownames(metafilt) <- metafilt$sample_ID
+
+
+metafilt$sample_ID <- metafilt$sample
+
+metafilt$sample <- rownames(metafilt)
+
+
+# Export metadata
+fwrite(metafilt, 'metadata_DMD_202503.KB.tsv', sep = '\t')
+
+
+### General settings
+
+filt.version <- ''
+filtering    <- ''
+writetables  <- T
+save.Figs    <- T
+res.dir      <- 'DMD_WGS_SQM_R1.2'; dir.create(res.dir)
+#platforms <- c('illumina', 'PacBIO')
+
+## color palette
+alpha   <- 0.9
+pal.man <- c(brewer.pal(7, 'Set1'), brewer.pal(8, 'Accent')[c(1,2,6)], brewer.pal(8, 'Set2')[c(1,3,5,6,7)], brewer.pal(8, 'Dark2') )
+pal.man <- c(colorvec[c(8,32,12:14,17,24,1:2,4,7,5,6,3,10,11,27:28,9,29)], 'grey', 'black')
+pal.man <- alpha(c(pal.man, pal.man), alpha)
+
+## taxonomic ranks
+ranks <- c("superkingdom", "phylum", "class", "order", "family", "genus", "species")
+
+### minitax settings
+## Databse
+db <- 'all_NCBI_genomes'
+db.dir <- 'C:/data/databases/all_NCBI_genomes'
+## Genome Size normalization?
+NormToGenomeSize <- F
+NormFunction     <- 'mean'
+## MAPQ filtering ?
+mapq.filt <- NA #  1:59 # 
+## Filtering samples
+filter.samples.pattern <- 'LCA|Undetermined|SpeciesEstimate'  ### filter out LCA method
+
+
+### Filtering
+
+## Omit very low read count samples
+min.read.count  <- 1000
+
+## Exclude unclassified reads?
+exclude.unclass <- T
+
+## Omit very low readcount taxa
+min_species_read_count_filter <- 10 ## min in any sample
+
+## Omit very low readcount taxa
+min_species_total_count_filter <- 20 ## total in all samples
+
+## Omit very low abundance taxa 
+# filter out species in each sample with lower than 1 read per 100,000 reads
+min_species_ratio_filter <- 0.00001
+
+
+### Gold Standard Settings
+cami.lineage <- 'db'
+add.GS.taxa <- F ## add all GS taxa to the barplots and the correlation plots?
+zymo.GS <- read_delim('C:/data/databases/zymo/zymo_6331_composition.txt')
+GS_name <- 'GS_reference'
+GS_nr   <- 1
+just_GS <- T
+vars <- 'platform' #('project') # c('DNA_isolation_method', 'db', 'workflow', 'method', 
+glom_spec <- T
+consider.euk <- T
+count_multiplier <- 100000
+count_colname    <- 'Genome Copy'
+
+## Fix taxa
+crop_taxa <- NULL # 'Veillonella rogosae|Prevotella corporis'
+
+genera_to_glom <- NULL # data.frame(
+#  glom= c('Veillonella', 'Faecalibacterium', 'Prevotella'),
+#  to  = c('Veillonella rogosae','Faecalibacterium prausnitzii', 'Prevotella corporis')) ## NULL
+
+species_to_glom <- NULL # data.frame(
+#  glom= c('Bacteroides fragilis', 'Bacteroides fragilis CAG:47', 'Bacteroides fragilis_A', "Secundilactobacillus pentosiphilus", "Clostridium hathewayi CAG:224"),
+#  to  = c(rep('Bacteroides fragilis', 3), 'Lactobacillus pentosiphilus', 'Hungatella hathewayi' )) ## NULL
+
+
+save_image <- T
+```
+
+
+
+# Notes
+
+- Many samples of several differnt dogs were taken
+- The Dogs are from 3 differnt Litters
+- WGS libraries were generated and sequenced with an Illumina MySeq
+- The reads were then filtered, trimmed and merged using *fastp*
+- SqueezeMeta was carried out on the unmerged and unfiltered R1 and R2 reads
+
+- Reads that were unassigned within a rank were kept (LCA could not resolve)
+
+
+# Import SQM R1-R2 Results
+
+## Import SQM
+```{r, eval=F}
+library(SQMtools)
+
+sqm.all <- readRDS('SQM_WGS_R1.2/DMD_WGS_SM_final.rds')
+
+# create contig table
+contig_dt <- as.data.table(sqm.all$contigs$abund, keep.rownames = 'contig_ID')
+
+fwrite(contig_dt, paste0(res.dir, '_contig_dt.tsv.gz'), sep = '\t')
+```
+
+
+```{r, eval=F}
+sqm.all$misc$samples <- gsub('.*_DMD', 'DMD', sqm.all$misc$samples)
+```
+
+
+```{r, eval=F}
+meta_R1.2 <- data.frame(sample_ID = sqm.all$misc$samples)
+
+#meta_R1.2$sample_ID <- gsub('.*_DMD', 'DMD', meta_R1.2$sample)
+
+#meta_R1.2$sample <- pgsub('.*_DMD', 'DMD', meta_R1.2$sample)
+
+meta_R1.2 <- merge(meta_R1.2, metafilt, by = 'sample_ID', all.x = T)
+
+setDT(meta_R1.2)
+
+meta_R1.2[is.na(sample), sample := sample_ID]
+
+meta_R1.2 <- meta_R1.2[!grepl('ONT_16S', sample), ]
+
+setdiff(meta_R1.2$sample_ID, sqm.all$misc$samples)
+
+
+#all.equal(meta_R1.2$sample_ID, sqm.all$misc$samples)
+
+setDF(meta_R1.2)
+
+rownames(meta_R1.2) <- meta_R1.2$sample_ID
+
+
+meta_R1.2 <- meta_R1.2[sqm.all$misc$samples, ]
+
+
+sqm.all$metadata <- meta_R1.2
+
+
+meta_R1.2 <- sqm.all$metadata
+
+
+all.equal(rownames(meta_R1.2), sqm.all$misc$samples)
+
+
+```
+
+
+
+
+### Has to be done only once
+```{r, eval=F}
+#### MAKE PS OBJECT FROM SQM OBJECT
+metadata <-  data.frame(sqm.all$metadata) # rownames.from.1st.col( data.frame(sqm.all$metadata) )
+#rownames(metadata) <- metadata$sample_ID
+
+#setdiff(sqm.all$misc$samples, rownames(metadata))
+
+ps.all <- SQM_to_phyloseq(
+  SQM      = sqm.all,          # the object from step 2
+  features = "species",      # any rank in sqm$taxa, e.g. "species","phylum",…
+  count    = "abund"      # raw read counts; use "tpm","percent",… if preferred
+  ,md       = NULL            # omit if you have no extra metadata
+
+)
+
+sample_names(ps.all) <- gsub('.*_DMD', 'DMD', sample_names(ps.all))
+```
+
+
+```{r, eval=F}
+
+meta_R1.2 <- data.frame(sample_ID = sample_names(ps.all))
+
+#meta_R1.2$sample <- pgsub('.*_DMD', 'DMD', meta_R1.2$sample)
+
+meta_R1.2 <- merge(meta_R1.2, metafilt, by = 'sample_ID', all.x = T)
+
+setDT(meta_R1.2)
+
+meta_R1.2[is.na(sample), sample := sample_ID]
+
+meta_R1.2 <- meta_R1.2[!grepl('ONT_16S', sample), ]
+
+setdiff(meta_R1.2$sample_ID, sample.names(ps.all))
+
+
+#all.equal(meta_R1.2$sample_ID, sqm.all$misc$samples)
+
+setDF(meta_R1.2)
+
+rownames(meta_R1.2) <- meta_R1.2$sample_ID
+
+
+meta_R1.2 <- meta_R1.2[sample_names(ps.all), ]
+
+
+ps.all@sam_data  <- sample_data(meta_R1.2)
+
+
+```
+
+
+```{r, eval=F}
+
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+
+
+#### CORRECT RANK LEVELS
+colnames(taxtab) <- ranks
+
+ps.all   <- phyloseq(otu_table(as.matrix(otutab), taxa_are_rows = T),
+                     tax_table(as.matrix(taxtab)),
+                     sample_data(metadata))
+
+####
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+
+
+#### Export PS Object
+PS_outfile = 'DMD_megahit_PS_from_SQM_R1.2.rds'
+
+saveRDS(ps.all, PS_outfile)
+
+```
+
+
+## Import PS Object
+```{r}
+#### Import PS Object
+PS_outfile = 'DMD_megahit_PS_from_SQM_R1.2.rds'
+
+ps.all <- readRDS(PS_outfile)
+
+
+#### CORRECT SAMPLE NAMES
+sample_names(ps.all) <- paste0(sample_names(ps.all), '_WGS')
+ps.all@sam_data$sample  <- sample_names(ps.all)
+
+
+#### Add Vregion
+ps.all@sam_data$Vregion <- 'WGS'
+
+####
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+
+
+```
+
+
+## Filter for WGS samples
+
+```{r, echo=T, message=T, eval=T}
+if(nrow(metadata) != nrow(metafilt)) {
+  
+  message(('The following samples are not in the results:\n'), paste0(
+    setdiff(metafilt$sample, metadata$sample), collapse = '\n') )
+  
+  message(('The following samples are not in the metadata:\n'), paste0(
+    setdiff(metadata$sample, metafilt$sample), collapse = '\n') )
+  
+}
+```
+
+
+*one sample is missing! "DMD_C_PF1_220123_WGS"*
+```{r}
+
+### filter
+samples.to.keep <- plyr::rbind.fill(rownames(
+  metadata[metadata$target.subfragment == 'whole genom', ]
+))
+
+ps.all <- prune_samples(na.omit(samples.to.keep), ps.all)
+
+```
+
+
+
+
+```{r, message=T}
+#ps.dt   <- dt.from.ps(ps.all )
+
+ps.uni  <- dt.from.ps(ps.all, glom_samples = T, summarise.samples = 'Vregion')
+
+ps.filt <- ps.uni[sum_count > 0, ]
+
+message('Number of detected (total_read_count > 0) Taxa in all WGS samples:\n',
+        n_distinct(ps.filt$species) )
+```
+
+
+## Convert *NA* to *'missing'* in the taxonomy table ? (to avoid errors)
+
+Number of NAs fo each rank level: \n
+```{r, convert NA}
+metadata <- data.frame(sample_data(ps.all))
+snames   <- sample_names(ps.all)
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+
+apply(taxtab[,], 2, function(x) sum(is.na(x)))
+
+#taxtab[is.na(taxtab)] <- 'unclassified'
+
+#ps.all   <- phyloseq(otu_table(as.matrix(otutab), taxa_are_rows = T),
+#                     tax_table(as.matrix(taxtab)),
+#                     sample_data(metadata))
+```
+
+
+*'missing'* means that there is no associated taxon level for the given taxon, but the read itself was classified.  
+This should be considered when glomerating taxa, as *'missing'* taxa can be derived from different lineages.  
+To avoid this, the glomerating should be done using: *ignore_lineage=F* AND *ignore_lineage_below_rank=F*
+But the function work as intended if the missing appear as *NAs*, so DO NOT CONVERT NOW !!!
+```{r, eval=F}
+ps.all@tax_table[is.na(ps.all@tax_table)] <- 'missing'
+
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+
+
+```
+
+
+Rather, we'll give these an 'unknow_taxon' ID, where the taxon is the last non-NA column, *left* to the given rank in the tax_table.  
+(Similarly to *minitax* )  
+```{r, eval=T}
+
+taxtab_nonNA   <- replace_NA_taxa(data.table(taxtab), mode = 'left')
+taxtab         <- data.frame(taxtab_nonNA, row.names = rownames(taxtab))
+
+ps.all         <- phyloseq(otu_table(as.matrix(otutab), taxa_are_rows = T),
+                           tax_table(as.matrix(taxtab)),
+                           sample_data(metadata))
+
+
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+
+```
+
+## Format Ranks
+```{r}
+
+ps.data <- dt.from.ps(ps.all,
+                      glom_taxa=F, i=NA, t=NA, ignore_lineage = T, keep.all=T,
+                      melt = T, glom_samples = F, summarise.samples = NULL, by.var = 'sample')
+
+ps.data <- data.table(taxtab, keep.rownames = 'lineage')[, count := 1]
+melted  <- melt.data.table(ps.data, id.vars=c('lineage', 'count'), value.name = 'taxon', variable.name = 'rank')
+melted  <- melted[!is.na(taxon)]
+melted[, rank := fifelse(grepl('k_', taxon), 'superkingdom',
+                         fifelse(grepl('p_', taxon), 'phylum',
+                                 fifelse(grepl('c_', taxon), 'class',
+                                         fifelse(grepl('o_', taxon), 'order',
+                                                 fifelse(grepl('f_', taxon), 'family',
+                                                         fifelse(grepl('g_', taxon), 'genus',
+                                                                 fifelse(grepl('s_', taxon), 'species',
+                                                                         fifelse(grepl('unclassified', taxon, ignore.case = T), 'superkingdom', 'NA'))))))))]
+
+melted[, taxon := gsub('._', '', taxon) ]
+
+
+spreaded <- dcast.data.table(melted, lineage + count ~ rank, value.var = 'taxon')
+
+#spreaded[grepl('unclassified', superkingdom, ignore.case = T), species := 'Unclassified']
+
+taxtab <- data.frame(spreaded[, ..ranks], row.names = spreaded$lineage)
+
+ps.all         <- phyloseq(otu_table(as.matrix(otutab), taxa_are_rows = T),
+                           tax_table(as.matrix(taxtab)),
+                           sample_data(metadata))
+
+```
+
+
+## Export Base Phyloseq Object
+```{r}
+saveRDS(ps.all, paste0(res.dir, '/', res.dir, '_base_PS.rds'))
+
+
+```
+
+```{r}
+wgs <- data.table(taxa = rownames(otutab), sums = rowSums(otutab))
+# View(wgs)
+```
+
+# Re-Load
+```{r, echo=T, message=T, echo=F}
+## WGS with kraken2 on K2 Standard Database
+
+ps.all <- readRDS(paste0(res.dir, '/', res.dir, '_base_PS.rds'))
+#sample_names(ps.all) <- gsub('_bc.*', '', sample_names(ps.all))
+
+if (!all(grepl('_WGS', sample_names(ps.all)))) {
+  sample_names(ps.all) <- paste0(sample_names(ps.all), '_WGS')
+}
+
+ps.all@sam_data$sample  <- sample_names(ps.all)
+
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+
+#metadata <- data.frame(sample = sample_names(ps.all), row.names = sample_names(ps.all))
+
+cnames   <- intersect(colnames(metadata), colnames(metafilt))
+
+metadata <- merge(metadata, metafilt, by=cnames, all.x=T)
+rownames(metadata) <- metadata$sample
+```
+
+
+## Format Metadata
+```{r}
+setDT(metadata)
+setorder(metadata, dog_alias, sample_date)
+
+# create index per dog
+metadata[, col.var := seq_len(.N), by = dog_alias]
+
+# build sample_name = dog alias + number
+metadata[, sample_name := paste0(dog_alias, col.var)]
+
+# No row var as there is just one sample for each sample
+metadata[, row.var := 1]
+
+# group is the row.var + the col.var
+metadata[, group := .GRP, by = .(row.var, col.var)]
+
+
+setDF(metadata)
+```
+
+
+```{r, echo=T, message=T, eval=T}
+if(nrow(metadata) != nrow(metafilt)) {
+  
+  message(('The following samples are not in the results:\n'), paste0(
+    setdiff(metafilt$sample, metadata$sample), collapse = '\n') )
+  
+  message(('The following samples are not in the metadata:\n'), paste0(
+    setdiff(metadata$sample, metafilt$sample), collapse = '\n') )
+  
+}
+```
+
+
+```{r, echo=T, message=T, eval = T}
+rownames(metadata) <- metadata$sample
+
+ps.all@sam_data <- sample_data(metadata)
+
+```
+
+
+## Keep only samples that are present in both tables
+```{r}
+
+ps.all <- prune_samples(metadata$sample[!is.na(metadata$age_groups_all_foodtype)],
+                        ps.all)
+
+```
+
+
+
+# START WF
+
+## Merge age_groups_all_foodtype into 3 groups
+```{r}
+
+metadata[metadata$age_groups_all_foodtype %in% c('All_Ag4_solid_diet_halfyear',
+                                               'All_Ag5_solid_diet_oneyear',
+                                               'All_Ag6_solid_diet_after_oneyear'),
+        "age_groups_all_foodtype" ] <- 'All_Ag4_solid_diet'
+
+
+ps.all@sam_data <- sample_data(metadata)
+
+```
+
+## Import/Format ready
+```{r}
+
+metafilt <- as.data.table(metadata)
+
+sampdat  <- metadata
+
+```
+
+
+```{r}
+
+saveRDS(ps.all, paste0(res.dir, '/', res.dir, '_base_mod_PS.rds'))
+
+```
+
+
+## Summary of Read Counts and Classification Status
+
+```{r, eval = T}
+ps <- ps.all
+
+metadata <- data.frame(sample_data(ps.all))
+otutab   <- data.frame(otu_table(ps.all))
+taxtab   <- data.frame(tax_table(ps.all))
+
+## Viruses
+taxa.to.keep <- rownames(taxtab[taxtab$superkingdom == 'Viruses', ])
+
+otutab_virus   <- data.frame(NULL)
+
+if(length(taxa.to.keep) > 0) {
+  
+  ps <- prune_taxa(taxa.to.keep, ps.all)
+  
+  metadata_virus <- data.frame(sample_data(ps))
+  otutab_virus   <- data.frame(otu_table(ps))
+  taxtab_virus   <- data.frame(tax_table(ps))
+  
+  ps.virus <- ps
+
+}
+
+
+## Bacteria
+ps <- ps.all
+
+metadata <- data.frame(sample_data(ps.all))
+otutab   <- data.frame(otu_table(ps.all))
+taxtab   <- data.frame(tax_table(ps.all))
+
+taxa.to.keep <- rownames(taxtab[taxtab$superkingdom == 'Bacteria', ])
+
+ps <- prune_taxa(taxa.to.keep, ps.all)
+
+metadata_bacteria <- data.frame(sample_data(ps))
+otutab_bacteria   <- data.frame(otu_table(ps))
+taxtab_bacteria   <- data.frame(tax_table(ps))
+
+ps.bacteria <- ps
+
+```
+
+
+```{r}
+metadata <- data.frame(sample_data(ps.all))
+snames   <- sample_names(ps.all)
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+
+unclass.summary <- rbind(
+  
+  ## Classified Reads
+  colSums(otutab[ !grepl('unassigned|unclassified', rownames(otutab), ignore.case = T), ]),
+  
+  ## Unclassified Reads
+  colSums(otutab[ grepl('unassigned|unclassified', rownames(otutab), ignore.case = T), ]),
+  
+  ## All Reads
+  colSums(otutab[, ]),
+  
+  ## Ratio of Classified Reads to All Reads
+  colSums(otutab[ !grepl('unassigned|unclassified', rownames(otutab), ignore.case = T), ]) / colSums(otutab[, ]),
+  
+  ## Viral Reads
+  colSums(otutab_virus),
+  
+  ## Ratio of Viral Reads to All Reads
+  colSums(otutab_virus) / colSums(otutab),
+  
+  ## Bacterial Reads
+  colSums(otutab_bacteria),
+  
+  ## Ratio of Bacterial Reads to All Reads
+  colSums(otutab_bacteria) / colSums(otutab) 
+  
+  
+)
+
+
+rownames(unclass.summary) <- c('Classified Reads', 'Unclassified Reads', 'Total_Read_Count', 'Classification_Ratio', 
+                               'Viral Read Count', 'Ratio of Viral Reads', 'Bacterial Read Count', 'Ratio of Bacterial Reads')
+
+unclass.summary <- data.table(Variable=rownames(unclass.summary), unclass.summary)
+
+unclass.summary
+
+unclass.summary <- merge(melt(unclass.summary, value.name = 'value', variable.name = 'sample'), metadata, by.x='sample', by.y='sample')
+
+setDT(unclass.summary)
+
+
+fwrite(unclass.summary, paste0(res.dir, '/unclass_summary.tsv'), sep = '\t')
+```
+
+
+### Classification Summary Per Age Group
+```{r, fig.height = 8, fig.width = 15}
+
+gg <- ggplot(unclass.summary[!grepl('Ratio', Variable)
+                             , .(sum=sum(value)), by=.(Variable, age_groups_all_foodtype)], 
+             aes(Variable, sum)) + 
+  geom_col(aes(fill=Variable), position = 'dodge', color='black') +
+  scale_fill_manual(values = pal.man) +
+  scale_y_continuous(labels = scales::label_comma(), name = 'Read count') +
+  #coord_flip() +
+  theme_ipsum() +
+  theme(axis.text.x = element_blank()) +
+  facet_nested(cols = vars(age_groups_all_foodtype), 
+               #rows = vars(target.subfragment),
+               scales = 'free')
+
+gg
+
+ggsave(paste0(res.dir, '/Classification_summary_per_Age_Group.jpg'), gg, height = 8, width = 15, limitsize = F)
+
+```
+
+
+### Summary of Total Read Counts 
+```{r}
+
+gg <- ggplot(unclass.summary[Variable == 'Total_Read_Count'], aes(sample_ID, value)) + 
+  geom_col(aes(fill=dog_alias), position = 'dodge', color='black') +
+  scale_fill_manual(values = pal.man) +
+  #scale_y_percent() +
+  #coord_flip() +
+  theme_ipsum() +
+  theme(axis.text.x = element_blank()) +
+  facet_nested(cols = vars(Litter, age_groups_all_foodtype), 
+               rows = vars(target.subfragment),
+               scales = 'free')
+
+gg
+
+ggsave(paste0(res.dir, '/Total_read_counts.jpg'), gg, height = 12, width = 32, limitsize = F)
+
+```
+
+
+### Summary of Classification ( *Classified* / *All Reads* )
+```{r}
+
+
+gg <- ggplot(unclass.summary[Variable == 'Classification_Ratio'], aes(sample_ID, value)) + 
+  geom_col(aes(fill=dog_alias), position = 'dodge', color='black') +
+  scale_fill_manual(values = pal.man) +
+  scale_y_continuous(limits = c(0, 1), labels = function(x) paste0(round(x*100, 2), ' %')) +
+  #coord_flip() +
+  theme_ipsum() +
+  theme(axis.text.x = element_blank()) +
+  facet_nested(cols=vars(Litter, age_groups_all_foodtype), 
+               rows = vars(target.subfragment), 
+               scales = 'free')
+
+gg
+
+ggsave(paste0(res.dir, '/Classified_ratio.jpg'), gg, height = 12, width = 32, limitsize = F)
+
+```
+
+### Summary of Bacterial Reads ( *Bacterial reads* / *All Reads* )
+```{r, eval=T}
+
+
+gg <- ggplot(unclass.summary[Variable == 'Ratio of Bacterial Reads'], aes(sample_ID, value)) + 
+  geom_col(aes(fill=dog_alias), position = 'dodge', color='black') +
+  scale_fill_manual(values = pal.man) +
+  scale_y_continuous(limits = c(0, 1), labels = function(x) paste0(round(x*100, 2), ' %')) +
+  #coord_flip() +
+  theme_ipsum() +
+  theme(axis.text.x = element_blank()) +
+  facet_nested(cols=vars(Litter, age_groups_all_foodtype), 
+               rows = vars(target.subfragment),
+               scales = 'free')
+
+gg
+
+ggsave(paste0(res.dir, '/Ratio of Bacterial Reads.jpg'), gg, height = 12, width = 32, limitsize = F)
+
+```
+
+
+### Summary of Viral Reads ( *Viral reads* / *All Reads* ) in WGS samples
+```{r, eval=T}
+
+
+gg <- ggplot(unclass.summary[Variable == 'Ratio of Viral Reads' &
+                             target.subfragment == 'whole genom'], aes(sample, value)) + 
+  geom_col(aes(fill=dog_alias), position = 'dodge', color='black') +
+  scale_fill_manual(values = pal.man) +
+  scale_y_continuous(limits = c(0, 0.25), labels = function(x) paste0(round(x*100, 2), ' %')) +
+  #coord_flip() +
+  theme_ipsum() +
+  theme(axis.text.x = element_blank()) +
+  facet_nested(cols=vars(Litter, age_groups_all_foodtype), 
+               rows = vars(target.subfragment),
+               scales = 'free')
+
+gg
+
+ggsave(paste0(res.dir, '/Ratio of Viral Reads - WGS.jpg'), gg, height = 12, width = 32, limitsize = F)
+
+```
+
+
+## DONT Filter for Viruses
+```{r}
+#ps.all   <- ps
+
+metadata <- data.frame(sample_data(ps.all))
+otutab   <- data.frame(otu_table(ps.all))
+taxtab   <- data.frame(tax_table(ps.all))
+
+```
+
+
+## Filter samples based on total read count
+```{r, message=T}
+samples.to.keep <- colnames(
+  as.data.frame(otutab[,colSums(otutab) >= min.read.count])
+)
+
+message("The following samples were filtered out, because they had a read count less than ", min.read.count, ": \n", 
+        paste0(setdiff(sample_names(ps.all),  samples.to.keep), collapse = '\n'))
+
+ps.all <- prune_samples(samples.to.keep, ps.all)
+
+
+#abundance_threshold <- 1
+#filter_func <- filterfun(function(x) sum(x) > abundance_threshold)
+#ps.all <- filter_taxa(ps.all, filter_func, prune = TRUE)
+
+
+metadata <- data.frame(sample_data(ps.all))
+otutab   <- data.frame(otu_table(ps.all))
+taxtab   <- data.frame(tax_table(ps.all))
+
+
+```
+
+## Filter for Bacteria
+```{r}
+ps.all   <- ps.bacteria
+
+metadata <- data.frame(sample_data(ps.all))
+otutab   <- data.frame(otu_table(ps.all))
+taxtab   <- data.frame(tax_table(ps.all))
+
+```
+
+
+## Genome Size Adjustment ?
+```{r, eval=F}
+rrndb_file <- "databases/rrnDB-5.9_pantaxa_stats_NCBI.tsv"
+rrndb <- fread(rrndb_file)
+
+
+# beolvasás
+dmd <- data.table(otutab, keep.rownames = 'V1')
+#fread(paste0(res.dir,  '/', res.dir, '_otutab.tsv'))
+
+# Fajnév kinyerése az otutab első oszlopából (taxonomy)
+dmd[, species_name := V1]
+#dmd[, species_name := str_extract(V1, "s__[^;]+")]
+#dmd[, species_name := str_replace(species_name, "s__", "")]
+#dmd[, species_name := str_replace_all(species_name, "_", " ")]
+
+# 📚 rrnDB: csak species szint + name & mean
+rrndb_species <- rrndb[rank == "species", .(name, mean)]
+setnames(rrndb_species, "name", "species_name")
+
+
+dmd <- merge(dmd, rrndb_species, by = "species_name", all.x = TRUE)
+
+# NA → 1 (ahol nincs adat, ott 1 kópiaszámot feltételezünk)
+dmd[is.na(mean), mean := 1]
+
+# Count mezők visszaosztása (mindent kivéve: species_name, V1, mean)
+count_cols <- setdiff(colnames(dmd), c("species_name", "V1", "mean"))
+
+# Visszaosztjuk minden numeric count mezőt a megfelelő mean értékkel
+dmd[, (count_cols) := lapply(.SD, function(x) x / mean), .SDcols = count_cols]
+
+
+
+otutab <- data.frame(dmd[,-c(1:2)], row.names = dmd$V1)
+
+sampdat      <- metadata
+#sampdat$norm <- 'rrnDB_16S_copynumber'
+sampdat$target.subfragment <- 'rrnDB_norm'
+sampdat$sample <- paste0(sampdat$sample, '_rrnDB_norm')
+rownames(sampdat) <- sampdat$sample
+
+#colnames(otutab)  <- paste0(colnames(otutab), '_rrnDB_norm')
+
+
+ps.norm <- phyloseq(
+  otu_table(as.matrix(otutab), taxa_are_rows = T), 
+  tax_table(as.matrix(taxtab)),
+  sample_data(sampdat) )
+
+samples.to.keep <- grep('ONT_16S', sample_names(ps.norm), value = T)
+
+ps.norm <- prune_samples(samples.to.keep, ps.norm)
+
+
+metadata <- data.frame(sample_data(ps.norm))
+otutab   <- data.frame(otu_table(ps.norm))
+taxtab   <- data.frame(tax_table(ps.norm))
+
+#rowSums(otutab)
+#colSums(otutab)
+
+
+
+
+ps.all <- merge_phyloseq(ps.norm, ps.all)
+
+
+
+metadata <- data.frame(sample_data(ps.all))
+otutab   <- data.frame(otu_table(ps.all))
+taxtab   <- data.frame(tax_table(ps.all))
+
+
+metafilt <- metadata
+```
+
+
+## Filter Species for Min Read Count 
+Filter out taxa that are below the read count threshold in every sample
+
+```{r, message=T}
+
+## 
+if (!is.na(min_species_read_count_filter)) {
+
+  ps <- tax_glom_fast2(ps.all, rank = 'species', ignore_lineage = T)
+
+  otutab   <- data.frame(otu_table(ps))
+  taxtab   <- data.frame(tax_table(ps))
+  metadata <- data.frame(sample_data(ps))
+
+  
+  #otutab <- scale(otutab, center = F, scale = colSums(otutab))
+  
+  #otutab <- apply(otutab, 2, round, digits = 5)
+  
+  #colsums <- colSums(otutab)
+  
+  #stopifnot(  (all( colsums <= 1.02 ) & all( colsums >= 0.98 )) )
+  
+  otutab.dt  <- data.table(otutab, keep.rownames = 'taxon')
+  otutab.dt  <- melt.data.table(otutab.dt, id.vars = 'taxon', value.name = 'read_count', variable.name = 'sample')
+  
+  #otutab.dt[, sample_sum := sum(abundance), by=.(sample)]
+  
+  #otutab.dt[, sum_count := sum(read_count), by=.(sample)]
+  
+  #otutab.dt[, abundance := read_count / sum_count]
+  
+  #otutab.dt <- otutab.dt[abundance >= min_species_ratio_filter, ]
+  
+  otutab.dt[, max_count := max(read_count), by = taxon]
+  
+  otutab.filt <- otutab.dt[max_count >= min_species_read_count_filter, ]
+  
+  species.all     <- unique(otutab.dt$taxon)
+  species.to.keep <- unique(otutab.filt$taxon)
+  
+  n_species_all     <- length(species.all)
+  n_species_to_keep <- length(species.to.keep)
+  n_species_to_filt <- length(species.all) - length(species.to.keep)
+  
+  message(
+    "From the Detected Number of Species (N=", n_species_all,"), ", "the following Number of Species were Filtered Out, 
+    because they had a Max Read Count less than ", min_species_read_count_filter, ": \n", n_species_to_filt, 
+    " (",  paste0(round(( n_species_to_filt/ n_species_all* 100), 2), '%'), ")."  )
+  
+  #otutab   <- dcast(otutab.dt, taxon ~ sample, value.var = 'read_count',  fill = 0)
+  
+  #otutab   <- data.frame(otutab[,-1], row.names = otutab[,1])
+  
+  #taxtab   <- taxtab[is.element(rownames(taxtab), rownames(otutab)), ]
+
+  otutab   <- data.frame(otu_table(ps.all))
+  taxtab   <- data.frame(tax_table(ps.all))
+  metadata <- data.frame(sample_data(ps.all))
+
+  taxtab.filt   <- taxtab[taxtab$species %in% species.to.keep, ]
+  otutab.filt   <- otutab[rownames(taxtab.filt), ]
+  
+  
+  ps.all   <- phyloseq(otu_table(as.matrix(otutab.filt), taxa_are_rows = T),
+                       tax_table(as.matrix(taxtab.filt)),
+                       sample_data(metadata))
+  
+  otutab   <- data.frame(otu_table(ps.all))
+  taxtab   <- data.frame(tax_table(ps.all))
+  metadata <- data.frame(sample_data(ps.all))
+
+  
+}
+
+
+```
+
+
+## Filter Taxa for Min Total Read Count 
+Filter out taxa that are below the total read count threshold in the sum of every sample
+
+```{r, message=T}
+
+## 
+if (!is.na(min_species_total_count_filter)) {
+
+  ps <- tax_glom_fast2(ps.all, rank = 'species', ignore_lineage = T)
+
+  otutab   <- data.frame(otu_table(ps))
+  taxtab   <- data.frame(tax_table(ps))
+  metadata <- data.frame(sample_data(ps))
+
+  
+  #otutab <- scale(otutab, center = F, scale = colSums(otutab))
+  
+  #otutab <- apply(otutab, 2, round, digits = 5)
+  
+  #colsums <- colSums(otutab)
+  
+  #stopifnot(  (all( colsums <= 1.02 ) & all( colsums >= 0.98 )) )
+  
+  otutab.dt  <- data.table(otutab, keep.rownames = 'taxon')
+  otutab.dt  <- melt.data.table(otutab.dt, id.vars = 'taxon', value.name = 'read_count', variable.name = 'sample')
+  
+  #otutab.dt[, sample_sum := sum(abundance), by=.(sample)]
+  
+  #otutab.dt[, sum_count := sum(read_count), by=.(sample)]
+  
+  #otutab.dt[, abundance := read_count / sum_count]
+  
+  #otutab.dt <- otutab.dt[abundance >= min_species_ratio_filter, ]
+  
+  otutab.dt[, sum_count := sum(read_count), by = taxon]
+  
+  otutab.filt <- otutab.dt[sum_count >= min_species_total_count_filter, ]
+  
+  species.all     <- unique(otutab.dt$taxon)
+  species.to.keep <- unique(otutab.filt$taxon)
+  
+  n_species_all     <- length(species.all)
+  n_species_to_keep <- length(species.to.keep)
+  n_species_to_filt <- length(species.all) - length(species.to.keep)
+  
+  message(
+    "From the Detected Number of Species (N=", n_species_all,"), ", "the following Number of Species were Filtered Out, 
+    because they had a Total Read Count (sum of every sample) less than ", min_species_total_count_filter, ": \n", n_species_to_filt, 
+    " (",  paste0(round(( n_species_to_filt/ n_species_all* 100), 2), '%'), ")."  )
+  
+  #otutab   <- dcast(otutab.dt, taxon ~ sample, value.var = 'read_count',  fill = 0)
+  
+  #otutab   <- data.frame(otutab[,-1], row.names = otutab[,1])
+  
+  #taxtab   <- taxtab[is.element(rownames(taxtab), rownames(otutab)), ]
+
+  otutab   <- data.frame(otu_table(ps.all))
+  taxtab   <- data.frame(tax_table(ps.all))
+  metadata <- data.frame(sample_data(ps.all))
+
+  taxtab.filt   <- taxtab[taxtab$species %in% species.to.keep, ]
+  otutab.filt   <- otutab[rownames(taxtab.filt), ]
+  
+  
+  ps.all   <- phyloseq(otu_table(as.matrix(otutab.filt), taxa_are_rows = T),
+                       tax_table(as.matrix(taxtab.filt)),
+                       sample_data(metadata))
+  
+  otutab   <- data.frame(otu_table(ps.all))
+  taxtab   <- data.frame(tax_table(ps.all))
+  metadata <- data.frame(sample_data(ps.all))
+
+
+}
+
+
+```
+
+
+## Filter Taxa for Min Abundance ( *0.00001%* )
+Filter out taxa that are below the abundance (ratio) threshold in every sample
+
+```{r, message=T}
+
+## 
+if (!is.na(min_species_ratio_filter)) {
+
+  ps <- tax_glom_fast2(ps.all, rank = 'species', ignore_lineage = T)
+
+  otutab   <- data.frame(otu_table(ps))
+  taxtab   <- data.frame(tax_table(ps))
+  metadata <- data.frame(sample_data(ps))
+
+  
+  #otutab <- scale(otutab, center = F, scale = colSums(otutab))
+  
+  #otutab <- apply(otutab, 2, round, digits = 5)
+  
+  #colsums <- colSums(otutab)
+  
+  #stopifnot(  (all( colsums <= 1.02 ) & all( colsums >= 0.98 )) )
+  
+  otutab.dt  <- data.table(otutab, keep.rownames = 'taxon')
+  otutab.dt  <- melt.data.table(otutab.dt, id.vars = 'taxon', value.name = 'read_count', variable.name = 'sample')
+  
+  #otutab.dt[, sample_sum := sum(abundance), by=.(sample)]
+  
+  otutab.dt[, sum_count := sum(read_count), by=.(sample)]
+  
+  otutab.dt[, abundance := read_count / sum_count]
+  
+  #otutab.dt[, sum_count := sum(read_count), by = taxon]
+  
+  otutab.filt <- otutab.dt[abundance >= min_species_ratio_filter, ]
+  
+  species.all     <- unique(otutab.dt$taxon)
+  species.to.keep <- unique(otutab.filt$taxon)
+  
+  n_species_all     <- length(species.all)
+  n_species_to_keep <- length(species.to.keep)
+  n_species_to_filt <- length(species.all) - length(species.to.keep)
+  
+  message(
+    "From the Detected Number of Species (N=", n_species_all,"), ", "the following Number of Species were Filtered Out, 
+    because they had an Abundance (Ratio of Reads in the Sample) less than ", min_species_ratio_filter, ": \n", n_species_to_filt, 
+    " (",  paste0(round(( n_species_to_filt/ n_species_all* 100), 2), '%'), ")."  )
+  
+  #otutab   <- dcast(otutab.dt, taxon ~ sample, value.var = 'read_count',  fill = 0)
+  
+  #otutab   <- data.frame(otutab[,-1], row.names = otutab[,1])
+  
+  #taxtab   <- taxtab[is.element(rownames(taxtab), rownames(otutab)), ]
+
+  otutab   <- data.frame(otu_table(ps.all))
+  taxtab   <- data.frame(tax_table(ps.all))
+  metadata <- data.frame(sample_data(ps.all))
+
+  taxtab.filt   <- taxtab[taxtab$species %in% species.to.keep, ]
+  otutab.filt   <- otutab[rownames(taxtab.filt), ]
+  
+  
+  ps.all   <- phyloseq(otu_table(as.matrix(otutab.filt), taxa_are_rows = T),
+                       tax_table(as.matrix(taxtab.filt)),
+                       sample_data(metadata))
+  
+  otutab   <- data.frame(otu_table(ps.all))
+  taxtab   <- data.frame(tax_table(ps.all))
+  metadata <- data.frame(sample_data(ps.all))
+
+
+}
+
+
+```
+
+
+```{r}
+ranks <- c("superkingdom", "phylum", "class", "order", "family", "genus", "species")
+
+
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))[, ranks]
+metadata <- data.frame(sample_data(ps.all))
+
+ps.all   <- phyloseq(otu_table(as.matrix(otutab), taxa_are_rows = T),
+                     tax_table(as.matrix(taxtab)),
+                     sample_data(metadata))
+
+
+ranks    <- rank_names(ps.all)
+```
+
+
+```{r}
+
+metadata <- data.frame(sample_data(ps.all))
+otutab   <- data.frame(otu_table(ps.all))
+taxtab   <- data.frame(tax_table(ps.all))
+
+
+metafilt <- as.data.table(metadata)
+```
+
+
+
+## Export data
+```{r}
+saveRDS(ps.all,  paste0(res.dir, '/', res.dir, '_PS.rds'))
+
+fwrite(metadata, paste0(res.dir,  '/', res.dir, '_metadata.tsv'), sep = '\t', row.names = T)
+fwrite(otutab,   paste0(res.dir,  '/', res.dir, '_otutab.tsv'),   sep = '\t', row.names = T)
+fwrite(taxtab,   paste0(res.dir,  '/', res.dir, '_taxtab.tsv'),   sep = '\t', row.names = T)
+
+
+#ps_data <- merge(otutab, dmd[-1,], by='taxonomy')
+
+if(save_image) { save.image(paste0(res.dir,'.RData'), compress = 'xz') }
+
+
+##
+#saveRDS(prune_samples(metadata$sample[metadata$target.subfragment == 'rrnDB_norm'], ps.all),   paste0(res.dir, '/', res.dir, '_rrnDB_norm_PS.rds'))
+#saveRDS(prune_samples(metadata$sample[metadata$target.subfragment == 'V1-V9'], ps.all),        paste0(res.dir, '/', res.dir, '_V1-V9_PS.rds'))
+#saveRDS(prune_samples(metadata$sample[metadata$target.subfragment == 'whole genom'], ps.all),  paste0(res.dir, '/', res.dir, '_whole genom_PS.rds'))
+
+
+```
+
+
+
+# *START ANALYSIS*
+
+
+# B-diversity Analysis 
+
+Sample-wise Bray-Curtis distance matrix was used to asses B-diversity  
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+####
+distance <- "bray" #"robust.aitchison"
+norm     <-  NA # 'sum' # NA #
+method   <- "average"
+
+samples.to.keep <- plyr::rbind.fill(rownames(
+  metadata[, ]
+))
+
+ps <- prune_samples(samples.to.keep, ps.all)
+
+
+### 
+ps.prop <- norm.ps(ps, norm = norm) ## rlog normalized species counts
+## no prior normalization (before distance calculation, there is a normalization)
+
+suppressMessages(ord.nmds.bray <- ordinate(ps.prop, method="NMDS", distance=distance))
+
+bray.df <- plot_ordination(ps.prop, ord.nmds.bray, label="sample", title="Bray NMDS", justDF = T)
+
+
+### same thing
+ps.sub <- ps
+
+ps.dists <- phyloseq::distance(ps.sub, distance, type='samples')
+
+sampdat <- data.frame(sample_data(ps))
+
+
+saveRDS(bray.df, paste0(res.dir, '/bray.df.rds'))
+```
+
+## Hierarchial Clustering
+
+```{r, fig.width=20, fig.height=10}
+
+##
+
+Hclust <- hclust(ps.dists, method=method)
+
+plot(Hclust)
+
+Hclust_dt <- data.table(order = Hclust$order, sample = Hclust$labels)
+
+
+Hclust_tree <- as.dendrogram(Hclust)
+tip_data    <- as.data.frame(merge(Hclust_dt, metafilt, by.x='sample', by.y='sample'))
+row.names(tip_data) <- tip_data$sample
+tip_data    <- tip_data[Hclust_dt$sample, ]
+stopifnot( all.equal(tip_data$sample, Hclust_dt$sample) )
+
+library(ggtree)
+# Plot the tree using ggtree and color the tips based on cluster information
+ggt <- ggtree(Hclust_tree) %<+% tip_data +
+  #geom_tiplab() + geom_text(aes(label=sample_name)) + 
+  geom_tiplab(aes(color = host_diet_alias, label=sample_name ), size = 3, align = TRUE) +  # Add tip labels with colors
+  geom_tippoint(aes(color=Litter)) +
+  scale_color_manual(values = colorvec) +
+  theme_tree() +  # Use the tree theme
+  theme(legend.position = "right")  # Position the legend to the right
+
+ggt
+
+
+ggsave(paste0(res.dir, '/Dendrogram.jpg'),
+       ggt, height = 24, width = 16, limitsize = F)
+
+```
+
+
+### Add Clustering Results to PS object
+```{r}
+ps.all@sam_data$cluster <- 1
+
+
+metadata <- data.frame(sample_data(ps.all))
+otutab   <- data.frame(otu_table(ps.all))
+taxtab   <- data.frame(tax_table(ps.all))
+
+
+```
+
+
+
+## Heatmap {.tabset}
+
+
+```{r, fig.width=16, fig.height=16}
+# Assuming ps.dists is your distance matrix and dt is your metadata data.table
+# Convert the distance matrix to a data frame
+ps.dists_df <- as.data.frame(as.matrix(ps.dists))
+
+# Add sample names as a column for merging
+ps.dists_df$sample <- rownames(ps.dists_df)
+
+# Melt the distance data frame for ggplot2
+melted_dists <- melt(ps.dists_df, id.vars = "sample", variable.name = "sample2", value.name = "distance")
+
+# Merge with metadata
+melted_dists <- merge(melted_dists, metafilt, by.x = "sample",  by.y = "sample")
+melted_dists <- merge(melted_dists, metafilt, by.x = "sample2", by.y = "sample", suffixes = c("", ".2"))
+setDT(melted_dists)
+
+# Add hierarchy to rows
+melted_dists <- merge(Hclust_dt, melted_dists, by='sample')
+melted_dists <- merge(Hclust_dt, melted_dists, by.x='sample', by.y='sample2', suffixes = c("", ".2"))
+
+
+# melted_dists[, order.2 := NULL]
+
+# melted_dists <- melted_dists[dog_alias == 'Boszi',]
+```
+
+Heatmaps were generated from the sample-wise Bray-Curtis distance matrix
+
+
+
+### Faceted, Age-Ordered
+
+```{r, fig.width=16, fig.height=16}
+# Plot the heatmap using ggplot2
+p <- ggplot(melted_dists) +
+  geom_tile(aes(x = row.var, y = col.var, fill = distance)) +
+  #xlim ( c(1,1) ) + 
+  #ylim ( c(1,1) ) +
+  scale_fill_gradient2(#low = "#d73027", mid = "white", high = "#4575b4",
+                       low = "#FC4E07", mid = "white", high = "#00AFBB",
+                       midpoint = 0.5, # median(melted_dists$distance, na.rm = TRUE), 
+                       limit = c(0,1), #range(melted_dists$distance, na.rm = TRUE),
+                       name="Distance") +
+  theme_ipsum() +
+  theme(axis.text.x = element_blank(), # element_text(angle = 90, hjust = 1, vjust = 0.5),
+        axis.text.y = element_blank() ,# element_text(hjust = 1),
+        axis.title  = element_blank(),
+        panel.spacing = unit(0.05, 'mm')) +
+  facet_nested(rows=vars(Litter,   host_diet_alias,   dog_alias, group),
+               cols=vars(Litter.2, host_diet_alias.2, dog_alias.2, group.2), 
+               scales = "free", space = "free")
+
+print(p)
+ggsave(paste0(res.dir, '/HeatMap faceted age ordered.jpg'), p, width=32, height=32)
+```
+
+
+### Faceted, Similarity-Ordered
+
+```{r, fig.width=16, fig.height=16}
+# Plot the heatmap using ggplot2
+p <- ggplot(melted_dists) +
+  geom_tile(aes(x = order, y = order.2, fill = distance)) +
+  #xlim ( c(1,1) ) + 
+  #ylim ( c(1,1) ) +
+  scale_fill_gradient2(#low = "#d73027", mid = "white", high = "#4575b4",
+                       low = "#FC4E07", mid = "white", high = "#00AFBB",
+                       midpoint = 0.5, # median(melted_dists$distance, na.rm = TRUE), 
+                       limit = c(0,1), #range(melted_dists$distance, na.rm = TRUE),
+                       name="Distance") +
+  theme_ipsum() +
+  theme(axis.text.x = element_blank(), # element_text(angle = 90, hjust = 1, vjust = 0.5),
+        axis.text.y = element_blank() ,# element_text(hjust = 1),
+        axis.title  = element_blank(),
+        panel.spacing = unit(0.05, 'mm')) 
+  #facet_nested(rows=vars(order),
+  #             cols=vars(order.2), 
+  #             scales = "free", space = "free")
+
+print(p)
+ggsave(paste0(res.dir, '/HeatMap faceted sim ordered2.jpg'), p, width=32, height=32)
+```
+
+
+### Non-Faceted, ID-ordered
+
+```{r, fig.width=16, fig.height=16}
+distplot <- fviz_dist(ps.dists, 
+                      gradient = list(low = "#00AFBB", mid = "white", high = "#FC4E07"),
+                      order = T) + 
+  guides(fill = guide_legend( title =  'Distance')) +
+  theme(axis.text.x = element_blank(),
+        axis.text.y = element_blank())
+
+distplot # + ggtitle('minitax on all_NCBI_genomes')
+ggsave(paste0(res.dir, '/HeatMap ID Ordered.jpg'), distplot, width=24, height=24)
+
+
+```
+
+
+
+### Row and Column Ordered based on Similarity (with ComplexHeatmap)
+
+```{r, fig.width=16, fig.height=16}
+# Distance matrix
+ps.dists_m <- as.matrix(ps.dists)
+
+# Ensure that the rows in metafilt correspond to the columns in ps.dists
+# Subset metafilt to match the column names in ps.dists
+metafilt_filtered <- metafilt[
+  match(colnames(ps.dists_m), metafilt$sample),
+]
+
+stopifnot(all(metafilt_filtered$sample == colnames(ps.dists_m)))
+```
+
+
+```{r, fig.width=16, fig.height=16}
+group_vec <- factor(
+  metafilt_filtered$age_groups_all_foodtype,
+  levels = levels(factor(metafilt$age_groups_all_foodtype))
+)
+
+grp_levels <- levels(group_vec)
+
+# Palette
+my_cols <- c("#1b9e77", "#7570b3", "#8d2012", "#345f92")
+
+# Color mapping
+col_map <- setNames(my_cols[seq_along(grp_levels)], grp_levels)
+
+
+# Create the heatmap annotation for groups
+ha_top <- HeatmapAnnotation(
+  age_group = group_vec,
+  col = list(age_group = col_map),
+  annotation_name_side = "left",
+  show_legend = FALSE
+)
+ha_right <- rowAnnotation(
+  age_group = group_vec,
+  col = list(age_group = col_map),
+  annotation_name_side = "top"
+)
+```
+
+
+```{r, fig.width=16, fig.height=16}
+png(
+  filename = paste0(res.dir, '/HeatMap Ordered Complex.png'),
+  width    = 4000,   # pixels
+  height   = 3200,   # pixels
+  res      = 300     # DPI
+)
+
+
+# Create the heatmap
+ht <- Heatmap(ps.dists_m,
+        name = "Distance",
+        
+        heatmap_legend_param = list(title = "Distance"),
+        top_annotation = ha_top,
+        right_annotation = ha_right, 
+        
+        show_row_names = F,
+        show_column_names = F,
+        row_names_gp = gpar(fontsize = 10),
+        column_names_gp = gpar(fontsize = 10),
+        
+        cluster_rows    = Hclust_tree,
+        cluster_columns = Hclust_tree,
+ 
+        show_row_dend    = TRUE,
+        show_column_dend = TRUE,
+       )
+
+
+draw(ht)
+dev.off()
+
+ht
+
+```
+
+
+## NMDS {.tabset}
+
+*Non-metric Multi-Dimensional Scaling* (NMDS) was carried out on the Bray-Curtis distance matrix
+
+```{r}
+
+# your palette (keep order aligned with levels(mod$group))
+my_cols <- c("#1b9e77", "#7570b3", "#8d2012", "#345f92")
+
+grp_levels <- levels(bray.df$age_groups_all_foodtype)
+col_map    <- setNames(my_cols, grp_levels)
+
+
+```
+
+
+### NMDS v1: color = Litter; shape = host_diet_alias -> Figure 1A
+```{r, fig.width=12, fig.height=9}
+scatplot <- function(bray.df) {
+  ggplot(bray.df, 
+         aes(NMDS1, NMDS2)) +
+    geom_point(aes(shape      = age_groups_all_foodtype,   #sequencing_date,
+                   color      = Litter), size=2) +
+    #geom_text_repel(aes(label = sample_name, color=DNA_isolation_method)) +   
+    scale_color_npg() +
+    theme_ipsum() 
+} 
+
+pn1 <- scatplot(bray.df[,])
+pn1
+ggsave(paste0(res.dir, '/NMDS.v1.jpg'), pn1, width=12, height=9)
+
+```
+
+### NMDS v2: color = dog_alias; shape = host_diet_alias
+```{r, fig.width=12, fig.height=9}
+scatplot <- function(bray.df) {
+  ggplot(bray.df, 
+         aes(NMDS1, NMDS2)) +
+    geom_point(aes(shape      = Litter, #sequencing_date,
+                   color      = age_groups_all_foodtype), size=2) +
+    #geom_text_repel(aes(label = sample_name, color=group)) +  
+    scale_color_manual(values=col_map) +
+    theme_ipsum() 
+} 
+
+pn2 <- scatplot(bray.df[,])
+pn2
+ggsave(paste0(res.dir, '/NMDS.v2.jpg'), pn2, width=12, height=9)
+```
+
+### NMDS v3: color = age.in.years; shape = host_diet_alias
+```{r, fig.width=12, fig.height=9}
+scatplot <- function(bray.df) {
+  ggplot(bray.df, 
+         aes(NMDS1, NMDS2)) +
+    geom_point(aes(shape      = age_groups_all_foodtype, #sequencing_date,
+                   color      = dog_alias), size=2) +
+    #geom_text_repel(aes(label = sample_name, color=group)) +    
+    #scale_color_manual(values=col_map) +
+    theme_ipsum() 
+} 
+
+pn3 <- scatplot(bray.df[,])
+pn3
+ggsave(paste0(res.dir, '/NMDS.v3.jpg'), pn3, width=12, height=9)
+
+```
+
+
+
+# Statistical tests on Dogs and Litters and Feeding Types  {.tabset}
+
+*PERMIDISP is a multivariate analysis of the homogeneity of groups dispersions (variances), which can be used as a means of assessing beta diversity.*\
+
+*PERMANOVA: Permutational Multivariate Analysis of Variance Using Distance Matrices*\
+
+## PERMANOVA Comparison Across All Litters and Feeding Types 
+
+
+“Because litter membership was perfectly nested within individual dogs, litter effects were fully absorbed by the dog identity term in sequential PERMANOVA models and could not be independently estimated once dog was included. Therefore, litter effects were assessed in models conditioning on dog identity via restricted permutations.”
+
+
+```{r, fig.width=12, fig.height=6}
+
+otutab_t <- data.frame(t(otu_table(ps)))
+otutab   <- data.frame((otu_table(ps)))
+sampdat  <- data.frame(sample_data(ps))
+
+
+stopifnot(all(rownames(sampdat) == colnames(otutab)))
+stopifnot(all(rownames(sampdat) == rownames(otutab_t)))
+
+ps.dists <- phyloseq::distance(ps, distance, type='samples')
+dist_df  <- as.data.frame(as.matrix(ps.dists))
+
+dist_df.gt <- merge(data.frame(sample_1 = rownames(dist_df), dist_df) %>% gather(sample_2, distance, -1),
+                    sampdat, by.x='sample_1', by.y='sample_ID')
+
+
+write.table(dist_df,      paste0(res.dir, '/distsance_matrix.tsv'), row.names = T, sep='\t', quote=F)
+write.table(dist_df.gt,   paste0(res.dir, '/distsance_matrix.gt.tsv'), row.names = T, sep='\t', quote=F)
+```
+
+A p-value less than 0.05 indicates that the centroids of the groups in the multivariate space are significantly different.
+
+
+### PERMANOVA: age_groups_all_foodtype + dog_alias, no strata, by = 'terms'
+```{r}
+
+permanova.full <- adonis2(otutab_t ~ age_groups_all_foodtype + dog_alias,
+                          data=sampdat, 
+                          method=distance, 
+                          # strata = sampdat$dog_alias, 
+                          by = 'terms')
+permanova.full
+
+permanova.full <- data.table(data.frame(group=rownames(permanova.full), permanova.full))
+
+permanova.full[!is.na(Pr..F.), is.significant := fifelse(Pr..F. <= 0.05, TRUE, FALSE)]
+permanova.full[,label := fifelse(is.significant == TRUE, '*', NA)]
+
+
+write_tsv(permanova.full, paste0(res.dir, '/permanova.age.first.tsv'))
+
+```
+
+```{r, fig.width=15, fig.height=6}
+
+ggR <- ggplot(permanova.full[!group %in% c('Total'),], aes(x=group, y=R2)) + 
+  geom_bar(stat="identity", fill="skyblue", color = 'black') +
+  labs(title="R-squared values from PERMANOVA",
+       y="R^2 value",
+       x="library") +
+  theme_ipsum() +
+  theme(axis.text.x = element_text(angle=45, hjust=1)) # +facet_grid(cols=vars(group))
+
+
+ggP <- ggplot(permanova.full[!group %in% c('Total'),], aes(x=group, y=Pr..F.)) + 
+  geom_bar(stat="identity", fill="coral", color = 'black') +
+  labs(title="P-values from PERMANOVA",
+       y="p-value",
+       x="Vregion") +
+  theme_ipsum() +
+  theme(axis.text.x = element_text(angle=45, hjust=1)) +
+  geom_hline(yintercept=0.05, linetype="dashed", color = "red") 
+  # + facet_grid(cols=vars(group))# Add a line for p=0.05 
+
+
+cowplot::plot_grid(ggR, ggP, nrow = 1)
+
+```
+
+```{r, fig.width=12, fig.height=6}
+
+perm.gg <- 
+  ggplot(permanova.full, aes(x=group, y=R2)) + 
+    geom_bar(aes(fill=is.significant), stat="identity",  color='black') +
+   # Add a label with the p-value and significance
+    geom_label(
+      data = permanova.full[!group %in% c('Total', 'Residual'),],
+      mapping = aes(
+        #x = (x_start + x_end) / 2,  # Midpoint between ZHMW and ZMB
+        #y = ymax,
+        label = paste0("p=", format(Pr..F., digits = 2)), fontface='italic'
+      ),
+      size = 4, vjust = -0.5, color = "black"
+    ) +
+    geom_label(
+      data = permanova.full[!group %in% c('Total', 'Residual') & !is.na(label),],
+      mapping = aes(
+        #x = (x_start + x_end) / 2,  # Midpoint between ZHMW and ZMB
+        #y = ymax,
+        label = paste0(label), fontface='bold'
+      ),
+      size = 7, vjust = -1, color = "black"
+    ) +
+    #"skyblue"
+    labs(title="Contribution of Terms to the Total Variability",
+         y="PERMANOVA R2 value",
+         x="term") +
+    theme_ipsum() +
+    theme(axis.text.x  = element_text(angle=45, hjust=1),
+          axis.title.x = element_blank())
+
+perm.gg
+
+saveRDS(perm.gg, paste0(res.dir, '/', 'permanova.age.first.rds'))
+
+
+```
+
+
+### PERMANOVA: dog_alias + age_groups_all_foodtype , no strata, by = 'terms'
+```{r}
+
+permanova.full <- adonis2(otutab_t ~ dog_alias + age_groups_all_foodtype,
+                          data=sampdat, 
+                          method=distance, 
+                          # strata = sampdat$dog_alias, 
+                          by = 'terms')
+permanova.full
+
+permanova.full <- data.table(data.frame(group=rownames(permanova.full), permanova.full))
+
+permanova.full[!is.na(Pr..F.), is.significant := fifelse(Pr..F. <= 0.05, TRUE, FALSE)]
+permanova.full[,label := fifelse(is.significant == TRUE, '*', NA)]
+
+
+write_tsv(permanova.full, paste0(res.dir, '/permanova.dog.first.tsv'))
+
+```
+
+```{r, fig.width=15, fig.height=6}
+
+ggR <- ggplot(permanova.full[!group %in% c('Total'),], aes(x=group, y=R2)) + 
+  geom_bar(stat="identity", fill="skyblue", color = 'black') +
+  labs(title="R-squared values from PERMANOVA",
+       y="R^2 value",
+       x="library") +
+  theme_ipsum() +
+  theme(axis.text.x = element_text(angle=45, hjust=1)) # +facet_grid(cols=vars(group))
+
+
+ggP <- ggplot(permanova.full[!group %in% c('Total'),], aes(x=group, y=Pr..F.)) + 
+  geom_bar(stat="identity", fill="coral", color = 'black') +
+  labs(title="P-values from PERMANOVA",
+       y="p-value",
+       x="Vregion") +
+  theme_ipsum() +
+  theme(axis.text.x = element_text(angle=45, hjust=1)) +
+  geom_hline(yintercept=0.05, linetype="dashed", color = "red") 
+  # + facet_grid(cols=vars(group))# Add a line for p=0.05 
+
+
+cowplot::plot_grid(ggR, ggP, nrow = 1)
+
+```
+
+```{r, fig.width=12, fig.height=6}
+
+perm.gg <- 
+  ggplot(permanova.full, aes(x=group, y=R2)) + 
+    geom_bar(aes(fill=is.significant), stat="identity",  color='black') +
+   # Add a label with the p-value and significance
+    geom_label(
+      data = permanova.full[!group %in% c('Total', 'Residual'),],
+      mapping = aes(
+        #x = (x_start + x_end) / 2,  # Midpoint between ZHMW and ZMB
+        #y = ymax,
+        label = paste0("p=", format(Pr..F., digits = 2)), fontface='italic'
+      ),
+      size = 4, vjust = -0.5, color = "black"
+    ) +
+    geom_label(
+      data = permanova.full[!group %in% c('Total', 'Residual') & !is.na(label),],
+      mapping = aes(
+        #x = (x_start + x_end) / 2,  # Midpoint between ZHMW and ZMB
+        #y = ymax,
+        label = paste0(label), fontface='bold'
+      ),
+      size = 7, vjust = -1, color = "black"
+    ) +
+    #"skyblue"
+    labs(title="Contribution of Terms to the Total Variability",
+         y="PERMANOVA R2 value",
+         x="term") +
+    theme_ipsum() +
+    theme(axis.text.x  = element_text(angle=45, hjust=1),
+          axis.title.x = element_blank())
+
+perm.gg
+
+saveRDS(perm.gg, paste0(res.dir, '/', 'permanova.dog.first.rds'))
+
+
+```
+
+### PERMANOVA: dog_alias + age_groups_all_foodtype , no strata, by = 'margin'
+```{r}
+
+permanova.full <- adonis2(otutab_t ~ dog_alias + age_groups_all_foodtype,
+                          data=sampdat, 
+                          method=distance, 
+                          # strata = sampdat$dog_alias, 
+                          by = 'onedf')
+permanova.full
+
+permanova.full <- data.table(data.frame(group=rownames(permanova.full), permanova.full))
+
+permanova.full[!is.na(Pr..F.), is.significant := fifelse(Pr..F. <= 0.05, TRUE, FALSE)]
+permanova.full[,label := fifelse(is.significant == TRUE, '*', NA)]
+
+
+write_tsv(permanova.full, paste0(res.dir, '/permanova.margin.tsv'))
+
+```
+
+```{r, fig.width=15, fig.height=6}
+
+ggR <- ggplot(permanova.full[!group %in% c('Total'),], aes(x=group, y=R2)) + 
+  geom_bar(stat="identity", fill="skyblue", color = 'black') +
+  labs(title="R-squared values from PERMANOVA",
+       y="R^2 value",
+       x="library") +
+  theme_ipsum() +
+  theme(axis.text.x = element_text(angle=45, hjust=1)) # +facet_grid(cols=vars(group))
+
+
+ggP <- ggplot(permanova.full[!group %in% c('Total'),], aes(x=group, y=Pr..F.)) + 
+  geom_bar(stat="identity", fill="coral", color = 'black') +
+  labs(title="P-values from PERMANOVA",
+       y="p-value",
+       x="Vregion") +
+  theme_ipsum() +
+  theme(axis.text.x = element_text(angle=45, hjust=1)) +
+  geom_hline(yintercept=0.05, linetype="dashed", color = "red") 
+  # + facet_grid(cols=vars(group))# Add a line for p=0.05 
+
+
+cowplot::plot_grid(ggR, ggP, nrow = 1)
+
+```
+
+```{r, fig.width=12, fig.height=6}
+
+perm.gg <- 
+  ggplot(permanova.full, aes(x=group, y=R2)) + 
+    geom_bar(aes(fill=is.significant), stat="identity",  color='black') +
+   # Add a label with the p-value and significance
+    geom_label(
+      data = permanova.full[!group %in% c('Total', 'Residual'),],
+      mapping = aes(
+        #x = (x_start + x_end) / 2,  # Midpoint between ZHMW and ZMB
+        #y = ymax,
+        label = paste0("p=", format(Pr..F., digits = 2)), fontface='italic'
+      ),
+      size = 4, vjust = -0.5, color = "black"
+    ) +
+    geom_label(
+      data = permanova.full[!group %in% c('Total', 'Residual') & !is.na(label),],
+      mapping = aes(
+        #x = (x_start + x_end) / 2,  # Midpoint between ZHMW and ZMB
+        #y = ymax,
+        label = paste0(label), fontface='bold'
+      ),
+      size = 7, vjust = -1, color = "black"
+    ) +
+    #"skyblue"
+    labs(title="Contribution of Terms to the Total Variability",
+         y="PERMANOVA R2 value",
+         x="term") +
+    theme_ipsum() +
+    theme(axis.text.x  = element_text(angle=45, hjust=1),
+          axis.title.x = element_blank())
+
+perm.gg
+
+saveRDS(perm.gg, paste0(res.dir, '/', 'permanova.margin.rds'))
+
+
+```
+
+
+
+
+## PairWise PERMANOVA among Age group foodtypes
+
+```{r, fig.width=9, fig.height=6}
+# Pairwise PERMANOVA
+
+pairwise_perm <- pairwiseAdonis::pairwise.adonis(ps.dists, sampdat$age_groups_all_foodtype)
+#pairwise_perm <- pairwiseAdonis::pairwise.adonis2(otutab_t ~ Litter, data=dist_df.gt)
+pairwise_perm
+pairwise_perm <- data.frame(pairwise_perm)
+
+write_tsv(pairwise_perm, paste0(res.dir, '/pairwise.permanova.tsv'))
+```
+
+
+```{r, fig.width=9, fig.height=6}
+ggR <-ggplot(pairwise_perm, aes(x=pairs, y=R2)) + 
+  geom_col(position = "dodge2", fill="skyblue", color = 'black') +
+  labs(title="R-squared values from Pairwise PERMANOVA",
+       y="R^2 value",
+       x="pairs") +
+  scale_fill_npg()+
+  coord_flip() +
+  theme_ipsum() +
+  theme(
+     #axis.text.x = element_text(angle=45, hjust=1)
+    ) 
+# + facet_grid(rows=vars(DNA_isolation_method))
+```
+
+
+```{r, fig.width=9, fig.height=6}
+ggP <-ggplot(pairwise_perm, aes(x=pairs, y=p.adjusted)) + 
+  geom_col(position = "dodge2", fill="coral", color = 'black') +
+  geom_text(aes(label=sig)) +
+  geom_hline(yintercept=0.05, linetype="dashed", color = "red") +
+  labs(title="p-values from Pairwise PERMANOVA",
+       y="p-value",
+       x="pairs") +
+  scale_fill_npg()+
+  coord_flip() +
+  theme_ipsum() +
+  theme(
+    #axis.text.x = element_text(angle=45, hjust=1)
+    )
+  # + facet_grid(cols=vars(DNA_isolation_method), scales = 'fixed')
+
+```
+
+```{r}
+
+cowplot::plot_grid(ggR, ggP, nrow = 1)
+
+```
+
+
+## PERMDISP2
+
+A procedure for the analysis of multivariate homogeneity of group dispersions
+
+### Analyse Dispersion of Age Group Feeding Types {.tabset}
+```{r, fig.width=9, fig.height=6}
+dis    <- ps.dists
+#dis
+groups <- factor(sampdat$age_groups_all_foodtype)
+#groups
+mod    <- betadisper(dis, groups)
+#mod
+
+permidisp    <- data.frame(distance_to_centroid=mod[["distances"]])
+disp.vectors <- data.frame(distance_to_centroid=mod[["vectors"]])
+
+```
+
+#### ANOVA on PERMIDISP test results
+```{r, fig.width=9, fig.height=6}
+anova(mod)
+anovadist <- data.frame(anova(mod))
+```
+
+#### Permutation test for F
+```{r, fig.width=9, fig.height=6}
+permutest <- permutest(mod, pairwise = TRUE, permutations = 999)
+permutest
+permutest.pw <- setNames(data.frame(permutest[["pairwise"]]$permuted), 'permuted_p.value')
+permutest.pw <- data.frame(pairs=rownames(permutest.pw), permutest.pw)
+permutest <- data.frame(permutest[["tab"]])
+
+```
+
+```{r, fig.width=12, fig.height=6}
+ggP <- ggplot(permutest.pw, aes(x=pairs, y=permuted_p.value)) + 
+  geom_bar(stat="identity", fill="coral", color='black') +
+  labs(title="PERMUTEST: Pair-wise difference in group homogeneity",
+       y="p-value",
+       x="") +
+  geom_hline(yintercept=0.05, linetype="dashed", color = "red") +
+  coord_flip()+
+  theme_ipsum() +
+  theme(
+    #axis.text.x = element_text(angle=0, hjust=0)
+    ) #+ facet_grid(cols=vars(group))
+
+ggP
+```
+
+
+#### Tukey's Honest Significant Differences
+```{r, fig.width=12, fig.height=6}
+(mod.HSD   <- TukeyHSD(mod))
+tukey.disp <- data.frame(mod.HSD[["group"]])
+tukey.disp <- data.frame(pairs = rownames(tukey.disp), tukey.disp)
+```
+
+```{r, fig.width=12, fig.height=6}
+ggP <- ggplot(tukey.disp, aes(x=pairs, y=p.adj)) + 
+  geom_bar(stat="identity", fill="coral", color='black') +
+  labs(title="Tukey's Honest Significant Differences in group homogeneity",
+       y="p-value",
+       x="") +
+  geom_hline(yintercept=0.05, linetype="dashed", color = "red") +
+  coord_flip()+
+  theme_ipsum() +
+  theme(
+    #axis.text.x = element_text(angle=0, hjust=0)
+    ) #+ facet_grid(cols=vars(group))
+
+ggP
+```
+
+
+#### PCoA and distances to centroid for each group
+```{r, fig.width=12, fig.height=6, eval=T}
+
+par(mfrow = c(1,3))
+PCoA1_vs_PCoA2 <- mod
+
+my_cols <- c("#1b9e77", "#7570b3", '#8d2012', '#345f92')
+
+plot(PCoA1_vs_PCoA2, col = my_cols, pch = c(16,17), cex = 1.1, 
+     ellipse = TRUE, hull = FALSE)
+
+PCoA1_vs_PCoA3 <- mod
+plot(PCoA1_vs_PCoA3, axes = c(3,1), seg.col = "forestgreen", seg.lty = "dashed",
+           col = my_cols, pch = c(16,17), cex = 1.1, ellipse = TRUE, hull = FALSE)
+
+### 
+#boxplot(mod)
+vegan:::boxplot.betadisper(mod)
+```
+
+### PCoA of Age Group Feeding Types
+```{r}
+
+# distances to centroid for each sample (what the betadisper test uses)
+dist_df <- data.frame(
+  sample = names(mod$distances),
+  group  = mod$group,
+  dist   = unname(mod$distances)
+)
+
+# your palette (keep order aligned with levels(mod$group))
+my_cols <- pal.man #  c("#1b9e77", "#7570b3", "#8d2012", "#345f92")
+
+grp_levels <- levels(mod$group)
+col_map <- setNames(my_cols, grp_levels)
+
+
+# sites: full PCoA scores
+sc <- as.data.frame(mod$vectors)
+sc$group <- mod$group
+
+# centroids: as stored internally
+cn <- as.data.frame(mod$centroids)
+cn$group <- rownames(cn)
+
+pcoa_cols <- grep("^PCoA", colnames(sc), value=TRUE)
+
+# helper for segments in chosen plane
+seg_df <- function(ax1, ax2) {
+  seg <- sc[, c("group", ax1, ax2)]
+  names(seg) <- c("group","x","y")
+
+  cen <- cn[, c("group", ax1, ax2)]
+  names(cen) <- c("group","xend","yend")
+
+  merge(seg, cen, by="group")
+}
+
+theme_pub <- theme_classic(base_size=10) +
+  theme(
+    legend.title = element_blank(),
+    axis.title   = element_text(face="bold")
+  )
+
+# PCoA1 vs PCoA2
+p12 <- ggplot(sc, aes(PCoA1, PCoA2, color=group)) +
+  geom_segment(
+    data=seg_df("PCoA1","PCoA2"),
+    aes(x=x,y=y,xend=xend,yend=yend),
+    alpha=0.35
+  ) +
+  stat_ellipse(aes(color=group), type="t", alpha=0.85)  +
+  geom_point(size=2.2) +
+  geom_point(data=cn, aes(PCoA1, PCoA2),
+             shape=4, stroke=1.2, size=3.2) +
+  scale_color_manual(values=col_map) +
+  scale_fill_manual(values=col_map) +
+  labs(x="PCoA1", y="PCoA2", title="PCoA1 vs PCoA2 (betadisper)") +
+  theme_pub
+
+
+# PCoA1 vs PCoA3
+p13 <- ggplot(sc, aes(PCoA1, PCoA3, color=group)) +
+  geom_segment(
+    data=seg_df("PCoA1","PCoA3"),
+    aes(x=x,y=y,xend=xend,yend=yend),
+    alpha=0.35
+  ) +
+  stat_ellipse(aes(color=group), type="t", alpha=0.85)  +
+  geom_point(size=2.2) +
+  geom_point(data=cn, aes(PCoA1, PCoA3),
+             shape=4, stroke=1.2, size=3.2) +
+  scale_color_manual(values=col_map) +
+  scale_fill_manual(values=col_map) +
+  labs(x="PCoA1", y="PCoA3", title="PCoA1 vs PCoA3 (betadisper)") +
+  theme_pub
+
+
+# ---- Distances boxplot (like vegan:::boxplot.betadisper) ----
+p_box <- ggplot(dist_df, aes(group, dist, fill = group)) +
+  geom_boxplot(width = 0.65, outlier.shape = NA, alpha = 0.7, linewidth = 0.6) +
+  geom_jitter(aes(color = group), width = 0.12, size = 1.6, alpha = 0.7, show.legend = FALSE) +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 3, fill = "white", color = "black") +
+  scale_fill_manual(values = col_map) +
+  scale_color_manual(values = col_map) +
+  labs(
+    x = NULL,
+    y = "Distance to group centroid",
+    title = "Homogeneity of dispersion: distances to centroid"
+  ) +
+  theme_pub +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1))
+```
+
+
+```{r, fig.width=15, fig.height=5}
+# print (base grid) or patchwork if you want a single row
+ggpcoa <- cowplot::plot_grid(p12   + theme(legend.position = 'none'),  # + labs(title = NULL),
+                            p13   + theme(legend.position = 'none'),  # + labs(title = NULL),
+                            p_box + theme(axis.text.x = element_blank()), # + labs(title = NULL),
+                            nrow = 1, rel_widths = c(1, 1, 1.5), align = 'h' )
+
+# If you want them in one figure:
+# install.packages("patchwork")
+# library(patchwork)
+# (p12 | p13) / p_box
+
+ggsave(paste0(res.dir, '/betadisper.png'), ggpcoa, width = 15, height = 6, bg = 'white')
+saveRDS( ggpcoa, paste0(res.dir, '/betadisper.rds'))
+
+ggpcoa
+```
+
+
+
+### Analyse Dispersion of Dogs {.tabset}
+```{r, fig.width=9, fig.height=6}
+dis    <- ps.dists
+#dis
+groups <- factor(sampdat$dog_alias)
+#groups
+mod    <- betadisper(dis, groups)
+#mod
+
+permidisp    <- data.frame(distance_to_centroid=mod[["distances"]])
+disp.vectors <- data.frame(distance_to_centroid=mod[["vectors"]])
+
+```
+
+#### ANOVA on PERMIDISP test results
+```{r, fig.width=9, fig.height=6}
+anova(mod)
+anovadist <- data.frame(anova(mod))
+```
+
+#### Permutation test for F
+```{r, fig.width=9, fig.height=6}
+permutest <- permutest(mod, pairwise = TRUE, permutations = 999)
+permutest
+permutest.pw <- setNames(data.frame(permutest[["pairwise"]]$permuted), 'permuted_p.value')
+permutest.pw <- data.frame(pairs=rownames(permutest.pw), permutest.pw)
+permutest <- data.frame(permutest[["tab"]])
+
+```
+
+```{r, fig.width=12, fig.height=6}
+ggP <- ggplot(permutest.pw, aes(x=pairs, y=permuted_p.value)) + 
+  geom_bar(stat="identity", fill="coral", color='black') +
+  labs(title="PERMUTEST: Pair-wise difference in group homogeneity",
+       y="p-value",
+       x="") +
+  geom_hline(yintercept=0.05, linetype="dashed", color = "red") +
+  coord_flip()+
+  theme_ipsum() +
+  theme(
+    #axis.text.x = element_text(angle=0, hjust=0)
+    ) #+ facet_grid(cols=vars(group))
+
+ggP
+```
+
+
+#### Tukey's Honest Significant Differences
+```{r, fig.width=12, fig.height=6}
+(mod.HSD   <- TukeyHSD(mod))
+tukey.disp <- data.frame(mod.HSD[["group"]])
+tukey.disp <- data.frame(pairs = rownames(tukey.disp), tukey.disp)
+```
+
+```{r, fig.width=12, fig.height=6}
+ggP <- ggplot(tukey.disp, aes(x=pairs, y=p.adj)) + 
+  geom_bar(stat="identity", fill="coral", color='black') +
+  labs(title="Tukey's Honest Significant Differences in group homogeneity",
+       y="p-value",
+       x="") +
+  geom_hline(yintercept=0.05, linetype="dashed", color = "red") +
+  coord_flip()+
+  theme_ipsum() +
+  theme(
+    #axis.text.x = element_text(angle=0, hjust=0)
+    ) #+ facet_grid(cols=vars(group))
+
+ggP
+```
+
+#### PCoA and distances to centroid for each group
+```{r, fig.width=12, fig.height=6, eval=T}
+
+par(mfrow = c(1,3))
+PCoA1_vs_PCoA2 <- mod
+
+my_cols <- c("#1b9e77", "#7570b3", '#8d2012', '#345f92')
+
+plot(PCoA1_vs_PCoA2, col = my_cols, pch = c(16,17), cex = 1.1, 
+     ellipse = TRUE, hull = FALSE)
+
+PCoA1_vs_PCoA3 <- mod
+plot(PCoA1_vs_PCoA3, axes = c(3,1), seg.col = "forestgreen", seg.lty = "dashed",
+           col = my_cols, pch = c(16,17), cex = 1.1, ellipse = TRUE, hull = FALSE)
+
+### 
+#boxplot(mod)
+vegan:::boxplot.betadisper(mod)
+```
+
+
+### PCoA of Dogs
+```{r}
+
+# distances to centroid for each sample (what the betadisper test uses)
+dist_df <- data.frame(
+  sample = names(mod$distances),
+  group  = mod$group,
+  dist   = unname(mod$distances)
+)
+
+# your palette (keep order aligned with levels(mod$group))
+my_cols <- pal.man #  c("#1b9e77", "#7570b3", "#8d2012", "#345f92")
+
+grp_levels <- levels(mod$group)
+col_map <- setNames(my_cols, grp_levels)
+
+
+# sites: full PCoA scores
+sc <- as.data.frame(mod$vectors)
+sc$group <- mod$group
+
+# centroids: as stored internally
+cn <- as.data.frame(mod$centroids)
+cn$group <- rownames(cn)
+
+pcoa_cols <- grep("^PCoA", colnames(sc), value=TRUE)
+
+# helper for segments in chosen plane
+seg_df <- function(ax1, ax2) {
+  seg <- sc[, c("group", ax1, ax2)]
+  names(seg) <- c("group","x","y")
+
+  cen <- cn[, c("group", ax1, ax2)]
+  names(cen) <- c("group","xend","yend")
+
+  merge(seg, cen, by="group")
+}
+
+theme_pub <- theme_classic(base_size=10) +
+  theme(
+    legend.title = element_blank(),
+    axis.title   = element_text(face="bold")
+  )
+
+# PCoA1 vs PCoA2
+p12 <- ggplot(sc, aes(PCoA1, PCoA2, color=group)) +
+  geom_segment(
+    data=seg_df("PCoA1","PCoA2"),
+    aes(x=x,y=y,xend=xend,yend=yend),
+    alpha=0.35
+  ) +
+  stat_ellipse(aes(color=group), type="t", alpha=0.85)  +
+  geom_point(size=2.2) +
+  geom_point(data=cn, aes(PCoA1, PCoA2),
+             shape=4, stroke=1.2, size=3.2) +
+  scale_color_manual(values=col_map) +
+  scale_fill_manual(values=col_map) +
+  labs(x="PCoA1", y="PCoA2", title="PCoA1 vs PCoA2 (betadisper)") +
+  theme_pub
+
+
+# PCoA1 vs PCoA3
+p13 <- ggplot(sc, aes(PCoA1, PCoA3, color=group)) +
+  geom_segment(
+    data=seg_df("PCoA1","PCoA3"),
+    aes(x=x,y=y,xend=xend,yend=yend),
+    alpha=0.35
+  ) +
+  stat_ellipse(aes(color=group), type="t", alpha=0.85)  +
+  geom_point(size=2.2) +
+  geom_point(data=cn, aes(PCoA1, PCoA3),
+             shape=4, stroke=1.2, size=3.2) +
+  scale_color_manual(values=col_map) +
+  scale_fill_manual(values=col_map) +
+  labs(x="PCoA1", y="PCoA3", title="PCoA1 vs PCoA3 (betadisper)") +
+  theme_pub
+
+
+# ---- Distances boxplot (like vegan:::boxplot.betadisper) ----
+p_box <- ggplot(dist_df, aes(group, dist, fill = group)) +
+  geom_boxplot(width = 0.65, outlier.shape = NA, alpha = 0.7, linewidth = 0.6) +
+  geom_jitter(aes(color = group), width = 0.12, size = 1.6, alpha = 0.7, show.legend = FALSE) +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 3, fill = "white", color = "black") +
+  scale_fill_manual(values = col_map) +
+  scale_color_manual(values = col_map) +
+  labs(
+    x = NULL,
+    y = "Distance to group centroid",
+    title = "Homogeneity of dispersion: distances to centroid"
+  ) +
+  theme_pub +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1))
+```
+
+
+```{r, fig.width=15, fig.height=5}
+# print (base grid) or patchwork if you want a single row
+ggpcoa <- cowplot::plot_grid(p12   + theme(legend.position = 'none'),  # + labs(title = NULL),
+                            p13   + theme(legend.position = 'none'),  # + labs(title = NULL),
+                            p_box + theme(axis.text.x = element_blank()), # + labs(title = NULL),
+                            nrow = 1, rel_widths = c(1, 1, 1.5), align = 'h' )
+
+# If you want them in one figure:
+# install.packages("patchwork")
+# library(patchwork)
+# (p12 | p13) / p_box
+
+ggsave(paste0(res.dir, '/betadisper.png'), ggpcoa, width = 15, height = 6, bg = 'white')
+saveRDS( ggpcoa, paste0(res.dir, '/betadisper.rds'))
+
+ggpcoa
+```
+
+
+
+
+#  Relative Abundance of Taxa (on each taxon level)
+
+```{r, Barplots}
+
+ps <- ps.all
+
+scales <- 'fixed'
+fig.height  <- 16
+fig.width   <- 40
+top <- 20
+top.MCM <- 8
+
+multiV <- c(F, T)
+
+fig.height.vr <- fig.height
+fig.width.vr  <- fig.width
+
+# Age group Palette
+my_cols <- setNames(c("#1b9e77", "#7570b3", "#8d2012", "#345f92"), levels(as.factor(metadata$age_groups_all_foodtype)))
+
+
+## plotting function for barplots
+plotfun <- function(ps, x='sample_name', t=t, fill=t) {
+  plot_bar(ps, x=x, fill=fill
+         ) + 
+    scale_fill_manual(values=as.character(pal.man)) +
+    guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+    theme_ipsum() + 
+    theme(legend.position="right", 
+          legend.text  = element_text(face = 'italic'), 
+          axis.text.x  = element_text(angle = 90), #blank(),
+          axis.title.x = element_blank(),
+          panel.spacing.x = unit(1.5, 'mm')) +
+    # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+    facet_nested(cols   = vars(age_groups_all_foodtype),
+                 rows   = vars(target.subfragment),
+                 scales = 'free',
+                 independent = 'x'
+                 )
+}
+
+```
+
+
+## Phylum level
+
+```{r, Glom taxa at Phylum-level}
+n <- 2
+
+t <- rank_names(ps)[n]
+
+## glomerate at n taxonomic level, regardless of lineage
+ps.glom <- tax_glom_fast2(ps, rank=t, rank_level=n, ignore_lineage = T)
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps.glom, 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+  top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps.glom, 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+  top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## get data
+ps.data.glom.top  <- df.from.ps(ps.glom.top,   comb=F)
+ps.data.glom      <- df.from.ps(ps.glom,       comb=F)
+ps.data.glom.norm <- df.from.ps(ps.glom.norm,  comb=F)
+
+## filenames for plots and tables
+filenames <- c(
+  paste0(res.dir, '_top' , top, '_', t, '_counts'),
+  paste0(res.dir, '_all_', t,           '_counts') 
+)
+
+
+ps.data.glom.sum <- data.table(melt(ps.data.glom.norm, id.vars = 1, value.name = 'abundance', variable.name = 'sample'))
+
+age.group.sum    <- copy(ps.data.glom.sum)
+setnames(age.group.sum, t, 'taxon')
+age.group.sum    <- merge(age.group.sum, metadata, by='sample')
+age.group.sum    <- age.group.sum[, .(mean_abundance = mean(abundance), sd_abundance = sd(abundance)), 
+                                     by=.(taxon, target.subfragment, age_groups_all_foodtype)]
+
+## write tables
+if (writetables) {
+
+  write_tsv(ps.data.glom.top, paste0(res.dir, '/', filenames[1], '.tsv')) 
+  write_tsv(ps.data.glom,     paste0(res.dir, '/', filenames[2], '.tsv')) 
+   
+  write_tsv(age.group.sum,    paste0(res.dir, '/', res.dir, '_', t, '_ratios','.summary.tsv'))
+  write_tsv(age.group.sum[taxon %in% top.taxa, ],  paste0(res.dir, '/', res.dir, '_top', top, '_', t, '_ratios','.summary.tsv')) 
+  
+ 
+}
+
+```
+
+```{r, fig.width=14, fig.height=10}
+ggplot(age.group.sum[taxon %in% top.taxa, ], 
+       aes(x=age_groups_all_foodtype, y=mean_abundance, fill=taxon) ) +
+  geom_col(color = 'black') + 
+  scale_fill_manual(values=as.character(pal.man)) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position="right", 
+        panel.spacing.x = unit(1.5, 'mm'),
+        legend.text = element_text(face  = 'italic'), #blank(),
+        axis.text.x  = element_text(angle = 90), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested(cols   = vars(age_groups_all_foodtype),
+               rows   = vars(target.subfragment),
+               scales = 'free',
+               independent = 'x'
+               ) +
+  ggtitle(paste0('Mean abundance of top', top, ' taxa'))
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_3.png'), width = 14, height = 10, bg = 'white')
+}
+```
+
+```{r, fig.width=20, fig.height=14}
+ggplot(age.group.sum[taxon %in% top.taxa, ], 
+       aes(x=taxon, y=mean_abundance, fill=age_groups_all_foodtype) ) +
+  geom_col(color = 'black') + 
+  geom_errorbar(aes(ymin = mean_abundance - sd_abundance, ymax = mean_abundance + sd_abundance), width = 0.2) +
+  scale_fill_manual(values=my_cols) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position = "none", 
+        panel.spacing.x = unit(1.5, 'mm'),
+        axis.text.x  = element_text(angle = 90, vjust = 1),
+        axis.text.y  = element_text(face  = 'italic'), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested(cols   = vars(age_groups_all_foodtype),
+               rows   = vars(target.subfragment),
+               scales = 'free',
+               independent = 'x'
+               ) +
+  ggtitle(paste0('Mean abundance of top', top, ' taxa on ', t, '-level')) +
+  coord_flip()
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_4.png'), width = 20, height = 14, bg = 'white')
+}
+```
+
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=F}
+ggtop20    <- cowplot::plot_grid(
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='B'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter B') + theme(legend.position = 'none'),
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='C'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter C'),
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='D'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter D') + theme(legend.position = 'none'),
+  ncol=1
+)
+
+ggtop20
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_1.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+```
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ggtop20    <- plotfun(ps.glom.norm.top, t=t, fill=t) + ggtitle('All Litters')
+
+ggtop20
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+
+```
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ggtop20    <- 
+  plotfun(ps.glom.norm.top, x = 'col.var', fill=t) + ggtitle('All Litters')
+
+
+ggtop20 + facet_nested(cols   = vars( dog_alias),
+                       #rows   = vars(target.subfragment),
+                       scales = 'free_x',
+                       independent = 'x'
+                       )
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_2.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+```
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+
+
+ps.glom.norm.top.phy <- ps.glom.norm.top
+ps.glom.norm.phy     <- ps.glom.norm
+ps.glom.top.phy      <- ps.glom.top
+ps.glom.phy          <- ps.glom
+
+```
+
+
+
+
+## Order level
+
+```{r, Glom taxa at Order-level}
+n <- 4
+
+t <- rank_names(ps)[n]
+
+## glomerate at n taxonomic level, regardless of lineage
+ps.glom <- tax_glom_fast2(ps, rank=t, rank_level=n, ignore_lineage = T)
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps.glom, 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+ top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps.glom, 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+  top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## get data
+ps.data.glom.top  <- df.from.ps(ps.glom.top,   comb=F)
+ps.data.glom      <- df.from.ps(ps.glom,       comb=F)
+ps.data.glom.norm <- df.from.ps(ps.glom.norm,  comb=F)
+
+## filenames for plots and tables
+filenames <- c(
+  paste0(res.dir, '_top' , top, '_', t, '_counts'),
+  paste0(res.dir, '_all_', t,           '_counts') 
+)
+
+
+ps.data.glom.sum <- data.table(melt(ps.data.glom.norm, id.vars = 1, value.name = 'abundance', variable.name = 'sample'))
+
+age.group.sum    <- copy(ps.data.glom.sum)
+setnames(age.group.sum, t, 'taxon')
+age.group.sum    <- merge(age.group.sum, metadata, by='sample')
+age.group.sum    <- age.group.sum[, .(mean_abundance = mean(abundance), sd_abundance = sd(abundance)), 
+                                     by=.(taxon, target.subfragment, age_groups_all_foodtype)]
+
+## write tables
+if (writetables) {
+  
+  write_tsv(ps.data.glom.top, paste0(res.dir, '/', filenames[1], '.tsv')) 
+  write_tsv(ps.data.glom,     paste0(res.dir, '/', filenames[2], '.tsv')) 
+ 
+  write_tsv(age.group.sum,    paste0(res.dir, '/', res.dir, '_', t, '_ratios','.summary.tsv'))
+  write_tsv(age.group.sum[taxon %in% top.taxa, ],  paste0(res.dir, '/', res.dir, '_top', top, '_', t, '_ratios','.summary.tsv')) 
+  
+}
+
+```
+
+```{r, fig.width=14, fig.height=10}
+ggplot(age.group.sum[taxon %in% top.taxa, ], 
+       aes(x=age_groups_all_foodtype, y=mean_abundance, fill=taxon) ) +
+  geom_col(color = 'black') + 
+  scale_fill_manual(values=as.character(pal.man)) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position="right", 
+        panel.spacing.x = unit(1.5, 'mm'),
+        legend.text = element_text(face  = 'italic'), #blank(),
+        axis.text.x  = element_text(angle = 90), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested(cols   = vars(age_groups_all_foodtype),
+               rows   = vars(target.subfragment),
+               scales = 'free',
+               independent = 'x'
+               ) +
+  ggtitle(paste0('Mean abundance of top', top, ' taxa'))
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_3.png'), width = 14, height = 10, bg = 'white')
+}
+```
+
+```{r, fig.width=20, fig.height=14}
+ggplot(age.group.sum[taxon %in% top.taxa, ], 
+       aes(x=taxon, y=mean_abundance, fill=age_groups_all_foodtype) ) +
+  geom_col(color = 'black') + 
+  geom_errorbar(aes(ymin = mean_abundance - sd_abundance, ymax = mean_abundance + sd_abundance), width = 0.2) +
+  scale_fill_manual(values=my_cols) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position = "none", 
+        panel.spacing.x = unit(1.5, 'mm'),
+        axis.text.x  = element_text(angle = 90, vjust = 1),
+        axis.text.y  = element_text(face  = 'italic'), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested(cols   = vars(age_groups_all_foodtype),
+               rows   = vars(target.subfragment),
+               scales = 'free',
+               independent = 'x'
+               ) +
+  ggtitle(paste0('Mean abundance of top', top, ' taxa on ', t, '-level')) +
+  coord_flip()
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_4.png'), width = 20, height = 14, bg = 'white')
+}
+```
+
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=F}
+ggtop20    <- cowplot::plot_grid(
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='B'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter B') + theme(legend.position = 'none'),
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='C'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter C'),
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='D'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter D') + theme(legend.position = 'none'),
+  ncol=1
+)
+
+ggtop20
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_1.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+```
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ggtop20    <- plotfun(ps.glom.norm.top, t=t, fill=t) + ggtitle('All Litters')
+
+ggtop20
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+
+```
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ggtop20    <- 
+  plotfun(ps.glom.norm.top, x = 'col.var', fill=t) + ggtitle('All Litters')
+
+
+ggtop20 + facet_nested(cols   = vars( dog_alias),
+                       #rows   = vars(target.subfragment),
+                       scales = 'free_x',
+                       independent = 'x'
+                       )
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_2.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+```
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ps.glom.norm.top.ord <- ps.glom.norm.top
+ps.glom.norm.ord     <- ps.glom.norm
+ps.glom.top.ord      <- ps.glom.top
+ps.glom.ord          <- ps.glom
+
+```
+
+
+
+## Family level
+
+```{r, Glom taxa at Family-level}
+n <- 5
+
+t <- rank_names(ps)[n]
+
+## glomerate at n taxonomic level, regardless of lineage
+ps.glom <- tax_glom_fast2(ps, rank=t, rank_level=n, ignore_lineage = T)
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps.glom, 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+  top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps.glom, 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+  top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## get data
+ps.data.glom.top  <- df.from.ps(ps.glom.top,   comb=F)
+ps.data.glom      <- df.from.ps(ps.glom,       comb=F)
+ps.data.glom.norm <- df.from.ps(ps.glom.norm,  comb=F)
+
+## filenames for plots and tables
+filenames <- c(
+  paste0(res.dir, '_top' , top, '_', t, '_counts'),
+  paste0(res.dir, '_all_', t,           '_counts') 
+)
+
+
+ps.data.glom.sum <- data.table(melt(ps.data.glom.norm, id.vars = 1, value.name = 'abundance', variable.name = 'sample'))
+
+age.group.sum    <- copy(ps.data.glom.sum)
+setnames(age.group.sum, t, 'taxon')
+age.group.sum    <- merge(age.group.sum, metadata, by='sample')
+age.group.sum    <- age.group.sum[, .(mean_abundance = mean(abundance), sd_abundance = sd(abundance)), 
+                                     by=.(taxon, target.subfragment, age_groups_all_foodtype)]
+
+## write tables
+if (writetables) {
+
+ write_tsv(ps.data.glom.top, paste0(res.dir, '/', filenames[1], '.tsv')) 
+ write_tsv(ps.data.glom,     paste0(res.dir, '/', filenames[2], '.tsv')) 
+ 
+ write_tsv(age.group.sum,    paste0(res.dir, '/', res.dir, '_', t, '_ratios','.summary.tsv'))
+ write_tsv(age.group.sum[taxon %in% top.taxa, ],  paste0(res.dir, '/', res.dir, '_top', top, '_', t, '_ratios','.summary.tsv')) 
+ 
+ 
+}
+
+```
+
+```{r, fig.width=14, fig.height=10}
+ggplot(age.group.sum[taxon %in% top.taxa, ], 
+       aes(x=age_groups_all_foodtype, y=mean_abundance, fill=taxon) ) +
+  geom_col(color = 'black') + 
+  scale_fill_manual(values=as.character(pal.man)) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position="right", 
+        panel.spacing.x = unit(1.5, 'mm'),
+        legend.text = element_text(face  = 'italic'), #blank(),
+        axis.text.x  = element_text(angle = 90), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested(cols   = vars(age_groups_all_foodtype),
+               rows   = vars(target.subfragment),
+               scales = 'free',
+               independent = 'x'
+               ) +
+  ggtitle(paste0('Mean abundance of top', top, ' taxa'))
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_3.png'), width = 14, height = 10, bg = 'white')
+}
+```
+
+```{r, fig.width=20, fig.height=14}
+ggplot(age.group.sum[taxon %in% top.taxa, ], 
+       aes(x=taxon, y=mean_abundance, fill=age_groups_all_foodtype) ) +
+  geom_col(color = 'black') + 
+  geom_errorbar(aes(ymin = mean_abundance - sd_abundance, ymax = mean_abundance + sd_abundance), width = 0.2) +
+  scale_fill_manual(values=my_cols) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position = "none", 
+        panel.spacing.x = unit(1.5, 'mm'),
+        axis.text.x  = element_text(angle = 90, vjust = 1),
+        axis.text.y  = element_text(face  = 'italic'), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested(cols   = vars(age_groups_all_foodtype),
+               rows   = vars(target.subfragment),
+               scales = 'free',
+               independent = 'x'
+               ) +
+  ggtitle(paste0('Mean abundance of top', top, ' taxa on ', t, '-level')) +
+  coord_flip()
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_4.png'), width = 20, height = 14, bg = 'white')
+}
+```
+
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=F}
+ggtop20    <- cowplot::plot_grid(
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='B'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter B') + theme(legend.position = 'none'),
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='C'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter C'),
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='D'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter D') + theme(legend.position = 'none'),
+  ncol=1
+)
+
+ggtop20
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_1.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+```
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ggtop20    <- plotfun(ps.glom.norm.top, t=t, fill=t) + ggtitle('All Litters')
+
+ggtop20
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+
+```
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ggtop20    <- 
+  plotfun(ps.glom.norm.top, x = 'col.var', fill=t) + ggtitle('All Litters')
+
+
+ggtop20 + facet_nested(cols   = vars( dog_alias),
+                       #rows   = vars(target.subfragment),
+                       scales = 'free_x',
+                       independent = 'x'
+                       )
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_2.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+```
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ps.glom.norm.top.fam <- ps.glom.norm.top
+ps.glom.norm.fam     <- ps.glom.norm
+ps.glom.top.fam      <- ps.glom.top
+ps.glom.fam          <- ps.glom
+
+```
+
+
+
+## Genus level
+
+```{r, Glom taxa at Genus-level}
+n <- 6
+
+t <- rank_names(ps)[n]
+
+## glomerate at n taxonomic level, regardless of lineage
+ps.glom <- tax_glom_fast2(ps, rank=t, rank_level=n, ignore_lineage = T)
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps.glom, 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+  top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps.glom, 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+  top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## get data
+ps.data.glom.top  <- df.from.ps(ps.glom.top,   comb=F)
+ps.data.glom      <- df.from.ps(ps.glom,       comb=F)
+ps.data.glom.norm <- df.from.ps(ps.glom.norm,  comb=F)
+
+## filenames for plots and tables
+filenames <- c(
+  paste0(res.dir, '_top' , top, '_', t, '_counts'),
+  paste0(res.dir, '_all_', t,           '_counts') 
+)
+
+
+ps.data.glom.sum <- data.table(melt(ps.data.glom.norm, id.vars = 1, value.name = 'abundance', variable.name = 'sample'))
+
+age.group.sum    <- copy(ps.data.glom.sum)
+setnames(age.group.sum, t, 'taxon')
+age.group.sum    <- merge(age.group.sum, metadata, by='sample')
+age.group.sum    <- age.group.sum[, .(mean_abundance = mean(abundance), sd_abundance = sd(abundance)), 
+                                     by=.(taxon, target.subfragment, age_groups_all_foodtype)]
+
+## write tables
+if (writetables) {
+
+ write_tsv(ps.data.glom.top, paste0(res.dir, '/', filenames[1], '.tsv')) 
+ write_tsv(ps.data.glom,     paste0(res.dir, '/', filenames[2], '.tsv')) 
+ 
+ write_tsv(age.group.sum,    paste0(res.dir, '/', res.dir, '_', t, '_ratios','.summary.tsv'))
+ write_tsv(age.group.sum[taxon %in% top.taxa, ],  paste0(res.dir, '/', res.dir, '_', top, 'taxa_', t, '_ratios','.summary.tsv')) 
+ 
+ 
+}
+
+```
+
+```{r, fig.width=14, fig.height=10}
+ggplot(age.group.sum[taxon %in% top.taxa, ], 
+       aes(x=age_groups_all_foodtype, y=mean_abundance, fill=taxon) ) +
+  geom_col(color = 'black') + 
+  scale_fill_manual(values=as.character(pal.man)) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position="right", 
+        panel.spacing.x = unit(1.5, 'mm'),
+        legend.text = element_text(face  = 'italic'), #blank(),
+        axis.text.x  = element_text(angle = 90), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested(cols   = vars(age_groups_all_foodtype),
+               rows   = vars(target.subfragment),
+               scales = 'free',
+               independent = 'x'
+               ) +
+  ggtitle(paste0('Mean abundance of top', top, ' taxa'))
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_3.png'), width = 14, height = 10, bg = 'white')
+}
+```
+
+```{r, fig.width=20, fig.height=14}
+ggplot(age.group.sum[taxon %in% top.taxa, ], 
+       aes(x=taxon, y=mean_abundance, fill=age_groups_all_foodtype) ) +
+  geom_col(color = 'black') + 
+  geom_errorbar(aes(ymin = mean_abundance - sd_abundance, ymax = mean_abundance + sd_abundance), width = 0.2) +
+  scale_fill_manual(values=my_cols) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position = "none", 
+        panel.spacing.x = unit(1.5, 'mm'),
+        axis.text.x  = element_text(angle = 90, vjust = 1),
+        axis.text.y  = element_text(face  = 'italic'), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested(cols   = vars(age_groups_all_foodtype),
+               rows   = vars(target.subfragment),
+               scales = 'free',
+               independent = 'x'
+               ) +
+  ggtitle(paste0('Mean abundance of top', top, ' taxa on ', t, '-level')) +
+  coord_flip()
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_4.png'), width = 20, height = 14, bg = 'white')
+}
+```
+
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=F}
+ggtop20    <- cowplot::plot_grid(
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='B'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter B') + theme(legend.position = 'none'),
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='C'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter C'),
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='D'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter D') + theme(legend.position = 'none'),
+  ncol=1
+)
+
+ggtop20
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_1.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+```
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ggtop20    <- plotfun(ps.glom.norm.top, t=t, fill=t) + ggtitle('All Litters')
+
+ggtop20
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+
+```
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ggtop20    <- 
+  plotfun(ps.glom.norm.top, x = 'col.var', fill=t) + ggtitle('All Litters')
+
+
+ggtop20 + facet_nested(cols   = vars( dog_alias),
+                       #rows   = vars(target.subfragment),
+                       scales = 'free_x',
+                       independent = 'x'
+                       )
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_2.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+```
+
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+
+ps.glom.norm.top.gen <- ps.glom.norm.top
+ps.glom.norm.gen     <- ps.glom.norm
+ps.glom.top.gen      <- ps.glom.top
+ps.glom.gen          <- ps.glom
+
+```
+
+
+
+## Species level
+
+```{r, Glom taxa at Species-level}
+n <- 7
+
+t <- rank_names(ps)[n]
+
+## glomerate at n taxonomic level, regardless of lineage
+#if (!all(taxa_names(ps) == data.frame(ps@tax_table$species))) {
+  ps.glom <- tax_glom_fast2(ps, rank=t, rank_level=n, ignore_lineage = T)  
+#} else {
+#  ps.glom <- ps
+#}
+
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps.glom, 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+  top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps.glom, 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+  top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## get data
+ps.data.glom.top  <- df.from.ps(ps.glom.top,   comb=F)
+ps.data.glom      <- df.from.ps(ps.glom,       comb=F)
+ps.data.glom.norm <- df.from.ps(ps.glom.norm,  comb=F)
+
+## filenames for plots and tables
+filenames <- c(
+  paste0(res.dir, '_top' , top, '_', t, '_counts'),
+  paste0(res.dir, '_all_', t,           '_counts') 
+)
+
+
+ps.data.glom.sum <- data.table(melt(ps.data.glom.norm, id.vars = 1, value.name = 'abundance', variable.name = 'sample'))
+
+age.group.sum    <- copy(ps.data.glom.sum)
+setnames(age.group.sum, t, 'taxon')
+age.group.sum    <- merge(age.group.sum, metadata, by='sample')
+age.group.sum    <- age.group.sum[, .(mean_abundance = mean(abundance), sd_abundance = sd(abundance)), 
+                                     by=.(taxon, target.subfragment, age_groups_all_foodtype)]
+
+## write tables
+if (writetables) {
+
+ write_tsv(ps.data.glom.top, paste0(res.dir, '/', filenames[1], '.tsv')) 
+ write_tsv(ps.data.glom,     paste0(res.dir, '/', filenames[2], '.tsv')) 
+ 
+ write_tsv(age.group.sum,    paste0(res.dir, '/', res.dir, '_', t, '_ratios','.summary.tsv'))
+ write_tsv(age.group.sum[taxon %in% top.taxa, ],  paste0(res.dir, '/', res.dir, '_top', top, '_', t, '_ratios','.summary.tsv')) 
+ 
+ 
+}
+
+```
+
+
+```{r, fig.width=14, fig.height=10}
+ggplot(age.group.sum[taxon %in% top.taxa, ], 
+       aes(x=age_groups_all_foodtype, y=mean_abundance, fill=taxon) ) +
+  geom_col(color = 'black') + 
+  scale_fill_manual(values=as.character(pal.man)) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position="right", 
+        panel.spacing.x = unit(1.5, 'mm'),
+        legend.text = element_text(face  = 'italic'), #blank(),
+        axis.text.x  = element_text(angle = 90), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested(cols   = vars(age_groups_all_foodtype),
+               rows   = vars(target.subfragment),
+               scales = 'free',
+               independent = 'x'
+               ) +
+  ggtitle(paste0('Mean abundance of top', top, ' taxa'))
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_3.png'), width = 14, height = 10, bg = 'white')
+}
+```
+
+```{r, fig.width=20, fig.height=14}
+ggplot(age.group.sum[taxon %in% top.taxa, ], 
+       aes(x=taxon, y=mean_abundance, fill=age_groups_all_foodtype) ) +
+  geom_col(color = 'black') + 
+  geom_errorbar(aes(ymin = mean_abundance - sd_abundance, ymax = mean_abundance + sd_abundance), width = 0.2) +
+  scale_fill_manual(values=my_cols) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position = "none", 
+        panel.spacing.x = unit(1.5, 'mm'),
+        axis.text.x  = element_text(angle = 90, vjust = 1),
+        axis.text.y  = element_text(face  = 'italic'), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested(cols   = vars(age_groups_all_foodtype),
+               rows   = vars(target.subfragment),
+               scales = 'free',
+               independent = 'x'
+               ) +
+  ggtitle(paste0('Mean abundance of top', top, ' taxa on ', t, '-level')) +
+  coord_flip()
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_4.png'), width = 20, height = 14, bg = 'white')
+}
+```
+
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=F}
+ggtop20    <- cowplot::plot_grid(
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='B'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter B') + theme(legend.position = 'none'),
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='C'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter C'),
+  plotfun(prune_samples(metafilt$sample_ID[metafilt$Litter =='D'], ps.glom.norm.top), t=t, fill=t) + ggtitle('Litter D') + theme(legend.position = 'none'),
+  ncol=1
+)
+
+ggtop20
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_1.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+```
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ggtop20    <- plotfun(ps.glom.norm.top, t=t, fill=t) + ggtitle('All Litters')
+
+ggtop20
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+
+```
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+ggtop20    <- 
+  plotfun(ps.glom.norm.top, x = 'col.var', fill=t) + ggtitle('All Litters')
+
+
+ggtop20 + facet_nested(cols   = vars( dog_alias),
+                       #rows   = vars(target.subfragment),
+                       scales = 'free_x',
+                       independent = 'x'
+                       )
+
+if (save.Figs){
+  ggsave(paste0(res.dir, '/', filenames[1], '_2.jpg'), width = fig.width.vr, height = fig.height.vr)
+}
+```
+
+
+
+```{r, fig.height=fig.height.vr, fig.width = fig.width.vr, eval=multiV[2]}
+
+ps.glom.norm.top.spec <- ps.glom.norm.top
+ps.glom.norm.spec     <- ps.glom.norm
+ps.glom.top.spec      <- ps.glom.top
+ps.glom.spec          <- ps.glom
+
+```
+
+
+
+# END ANALYSIS
+
+
+
+# TO-DO
+- MAASLIN and PERMANOVA like in the SqueezeMeta WGS results  (per taxon level)
+- Heatmap color annotation  -> OK
+- Make colors the same for age groups accross plots -> In progress...
+
+
+# Write outputs
+```{r}
+write_tsv_from_name <- function(x, name, dir = ".", ...) {
+  fn <- file.path(dir, paste0(name, ".tsv"))
+  data.table::fwrite(x, fn, sep = "\t", ...)
+  invisible(fn)
+}
+```
+
+
+```{r, eval=F}
+res_list <- list(
+  maaslin_res_all = maaslin_res_all,
+  permanova.full  = permanova.full
+)
+
+purrr::imap(res_list, ~write_tsv_from_name(.x, .y, dir = res.dir))
+
+```
+
+
+
+```{r}
+save.image(paste0(res.dir, '/', res.dir, '.RData'), compress = 'xz')
+```
+
+
+
+```{r bib, include=FALSE}
+# KEEP THIS AT THE END OF THE DOCUMENT TO GENERATE A LOCAL bib FILE FOR PKGS USED
+knitr::write_bib(sub("^package:", "", grep("package", search(), value=TRUE)), file='skeleton.bib')
+```
+

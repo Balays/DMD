@@ -1,0 +1,913 @@
+---
+title: "DMD 16S ONT V1-V9 QC"
+author: Balázs Kakuk
+output:
+   html_document:
+      toc: TRUE
+      toc_depth: 3
+      toc_float: TRUE
+      number_sections: TRUE
+      df_print: kable
+      
+---
+
+```{css, echo=FALSE}
+    body .main-container {
+      max-width: 90% !important;
+      width: 90% !important;
+    }
+    body {
+      max-width: 90% !important;
+      margin-left: auto;
+      margin-right: auto;
+    }
+```
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = F, fig.align = 'center', fig.height = 10, fig.width = 30, warning = F, message = F, error = F)
+
+##
+##### Import libraries and functions
+library(tidyverse)
+library(ggpubr)
+library(factoextra)
+library(FactoMineR)
+library(ggrepel)
+library(phyloseq, quietly = T)
+library(DESeq2)
+library(data.table)
+library(ggsci)
+library(hrbrthemes)
+library(ggh4x)
+library(RColorBrewer)
+library(stringr); library(stringi)
+#library(Rsubread)
+library(purrr)
+library(data.table)
+library(reshape2)
+library(ComplexHeatmap)
+library(circlize)
+library(vegan)
+library(pairwiseAdonis)
+
+load_prev <- F 
+
+if ( load_prev ) {
+  
+  res.dir      <- 'DMD_16S_QC'
+  load(paste0(res.dir,'.RData'))
+  
+}
+
+### Own functions
+misc.dir    <- 'C:/GitHub/Rlyeh/R'
+minitax.dir <- 'C:/GitHub/minitax/R'
+
+if (.Platform$OS.type!="windows") {
+
+  misc.dir  <- paste0('/mnt/', gsub(':', '/', tolower(gsub('/.*', '', misc.dir))),
+                      stri_replace_first_regex(misc.dir, '.*:\\/', '')
+  )
+
+  minitax.dir  <- paste0('/mnt/', gsub(':', '/', tolower(gsub('/.*', '', minitax.dir))),
+                         stri_replace_first_regex(minitax.dir, '.*:\\/', '')
+  )
+
+}
+
+for(f in list.files(misc.dir,    '*.R', full.names = T)) { try({source(f)}) }
+for(f in list.files(minitax.dir, '*.R', full.names = T)) { try({source(f)}) }
+
+bam.flags           <- fread(paste0(misc.dir, '/bam.flags.tsv'))
+gff_compare_classes <- fread(paste0(misc.dir, '/gff_compare.txt'))
+nproc <- 48
+
+#### ####
+
+
+##
+##### Metadata ####
+metadata     <- read.delim('metadata_DMD_202406.txt', sep = '\t')
+
+#metadata$sample_name <- metadata$sample_ID
+
+#metadata[, sample_ID := paste(sample_name, workflow, DB, sep = '_')]
+
+## filter for WGS ---- FOR NOW !!!
+
+## Age Groups
+metadata <- metadata %>%
+  mutate(age_groups_all_foodtype = case_when(
+    age.in.weeks >= 0 & age.in.weeks < 3.5 ~ "All_Ag1_breastmilk",
+    age.in.weeks >= 3.5 & age.in.weeks < 6 ~ "All_Ag2_breastmilk/complementary",
+    age.in.weeks >= 6 & age.in.weeks < 8 ~ "All_Ag3_transition_to_solid",
+    age.in.weeks >= 8 & age.in.weeks < 26 ~ "All_Ag4_solid_diet_halfyear",
+	  age.in.weeks >= 26 & age.in.weeks < 52 ~ "All_Ag5_solid_diet_oneyear",
+	  age.in.weeks >= 52 & age.in.weeks < 471 ~ "All_Ag6_solid_diet_after_oneyear",
+    TRUE ~ NA_character_  # Alapértelmezett érték, ha egyik feltétel sem teljesül
+  ))
+
+
+metadata$food_type   <- ifelse(str_detect(metadata$host.diet, 
+                  "Brit Care Grain Free Puppy Salmon & Potato \\+ breastmilk|Josera Family Plus \\+ breastmilk"), 
+                             "BreastMilk + CF", 
+                             ifelse(str_detect(metadata$host.diet, "breastmilk \\+ minced chicken breast"), 
+                                    "BreastMilk + BARF", 
+                                    ifelse(str_detect(metadata$host.diet, "BARF"), 
+                                           "BARF", 
+                                           ifelse(str_detect(metadata$host.diet, "breastmilk"), 
+                                                  "BreastMilk", 
+                                                  "CF"))))
+metadata$host.diet <- gsub("Euphausia Superba", "ES", metadata$host.diet)
+metadata$host.diet <- gsub("Rosa Canina", "RC", metadata$host.diet)
+metadata$host.diet <- gsub("Spirulina Platensis", "SP", metadata$host.diet)
+
+
+# add group var V1
+setDT(metadata)
+metadata[, age.in.months := round(age.in.days / 30, 0)]
+metadata[, group := .GRP, by=.(Litter, host.diet, dog_alias)]
+metadata[, group := seq_along(age.in.months), by=.(Litter, host_diet_alias, dog_alias, group)]
+
+# add group var V2
+metadata[, group := .GRP, by=.(Litter, age_groups_all_foodtype, dog_alias)]
+
+#
+metadata[, .N, group]
+
+# Add row and column var for plot
+metadata[, row.var := "1"]
+metadata[, col.var := "1"]
+
+metadata[, sample := sample_ID]
+
+setDF(metadata)
+
+
+metadata <- metadata[, -4]
+
+
+#metafilt <- metadata[metadata$library.screening.strategy != 'AMPLICON',]
+
+metafilt <- metadata
+
+metafilt[metafilt$library.screening.strategy == 'AMPLICON', 'sample_ID'] <- 
+  paste0(metafilt[metafilt$library.screening.strategy == 'AMPLICON', 'sample_ID'], '_ONT_16S')
+
+
+metafilt[metafilt$library.screening.strategy != 'AMPLICON', 'sample_ID'] <- 
+  paste0(metafilt[metafilt$library.screening.strategy != 'AMPLICON', 'sample_ID'], '_WGS')
+
+
+
+rownames(metafilt) <- metafilt$sample_ID
+
+
+metafilt$sample_ID <- metafilt$sample
+
+metafilt$sample <- rownames(metafilt)
+
+
+# Export metadata
+fwrite(metafilt, 'metadata_DMD_202503.KB.tsv', sep = '\t')
+
+
+### General settings
+
+filt.version <- ''
+filtering    <- ''
+writetables  <- T
+save.Figs    <- T
+res.dir      <- 'DMD_16S_QC'; dir.create(res.dir)
+#platforms <- c('illumina', 'PacBIO')
+
+## color palette
+alpha   <- 0.9
+pal.man <- c(brewer.pal(7, 'Set1'), brewer.pal(8, 'Accent')[c(1,2,6)], brewer.pal(8, 'Set2')[c(1,3,5,6,7)], brewer.pal(8, 'Dark2') )
+pal.man <- c(colorvec[c(8,32,12:14,17,24,1:2,4,7,5,6,3,10,11,27:28,9,29)], 'grey', 'black')
+pal.man <- alpha(c(pal.man, pal.man), alpha)
+
+## taxonomic ranks
+ranks <- c("superkingdom", "phylum", "class", "order", "family", "genus", "species")
+
+### minitax settings
+## Databse
+db <- 'all_NCBI_genomes'
+db.dir <- 'C:/data/databases/all_NCBI_genomes'
+## Genome Size normalization?
+NormToGenomeSize <- F
+NormFunction     <- 'mean'
+## MAPQ filtering ?
+mapq.filt <- NA #  1:59 # 
+## Filtering samples
+filter.samples.pattern <- 'LCA|Undetermined|SpeciesEstimate'  ### filter out LCA method
+
+
+### Filtering
+
+## Omit very low read count samples
+min.read.count  <- 1000
+
+## Exclude unclassified reads?
+exclude.unclass <- T
+
+## Omit very low readcount taxa
+min_species_read_count_filter <- 10 ## min in any sample
+
+## Omit very low readcount taxa
+min_species_total_count_filter <- 20 ## total in all samples
+
+## Omit very low abundance taxa 
+# filter out species in each sample with lower than 1 read per 100,000 reads
+min_species_ratio_filter <- 0.00001
+
+
+### Gold Standard Settings
+cami.lineage <- 'db'
+add.GS.taxa <- F ## add all GS taxa to the barplots and the correlation plots?
+zymo.GS <- read_delim('standards/zymo_6331_composition.txt')
+GS_name <- 'GS_reference'
+GS_nr   <- 1
+just_GS <- T
+vars <- 'platform' #('project') # c('DNA_isolation_method', 'db', 'workflow', 'method', 
+glom_spec <- T
+consider.euk <- T
+count_multiplier <- 100000
+count_colname    <- 'Genome Copy'
+
+## Fix taxa
+crop_taxa <- NULL # 'Veillonella rogosae|Prevotella corporis'
+
+genera_to_glom <- NULL # data.frame(
+#  glom= c('Veillonella', 'Faecalibacterium', 'Prevotella'),
+#  to  = c('Veillonella rogosae','Faecalibacterium prausnitzii', 'Prevotella corporis')) ## NULL
+
+species_to_glom <- NULL # data.frame(
+#  glom= c('Bacteroides fragilis', 'Bacteroides fragilis CAG:47', 'Bacteroides fragilis_A', "Secundilactobacillus pentosiphilus", "Clostridium hathewayi CAG:224"),
+#  to  = c(rep('Bacteroides fragilis', 3), 'Lactobacillus pentosiphilus', 'Hungatella hathewayi' )) ## NULL
+
+
+save_image <- T
+```
+
+
+
+# Notes
+
+
+
+# Read Length and Quality Check
+```{r}
+
+out_dir    <- res.dir #'DMD_16S_QC'
+dir.create(out_dir)
+
+```
+
+
+## Import Read Data
+```{r, eval=F}
+dir     <- 'D:/data/Gemini/DMD/DMD_ONT_16S/DMD_FINAL_fastq_MinION_J_210_read_stats'
+
+files   <- list.files(dir, recursive = T, full.names = T)
+
+i <- 1
+
+file <- files[i]
+
+mapfun <- function(i, files, dir) { 
+  dt <- NULL
+  file <- files[i]
+  message('Reading in: ', file, '...')
+  sample_name <- gsub('.meanQ.tsv.gz', '', gsub(paste0(dir, '/'), '', file) )
+  dt <- fread(file)
+  dt[, sample := sample_name]
+  return(dt)
+}
+
+proj_stats_dt <- purrr::map(1:length(files), mapfun, files, dir, .progress = T)
+
+proj_stats_dt <- rbindlist(proj_stats_dt)
+
+#setnames(proj_stats_dt, c('V1', 'V2'), c('read_id', 'length'))
+
+proj_stats_dt[,.N,sample]
+
+fwrite(proj_stats_dt[,.(sample, read_id, length, mean_Q)], 'D:/data/Gemini/DMD/DMD_ONT_16S/DMD_FINAL_fastq_MinION_J_210_read_stats.tsv.gz', sep = '\t')
+
+dt_plot   <-  try({fread('D:/data/Gemini/DMD/DMD_ONT_16S/DMD_FINAL_fastq_MinION_J_210_read_stats.tsv.gz')})
+
+proj_meta <-  unique(as.data.table(metafilt[,c('sample_ID', 'sample_name', 'dog_alias', 'host_diet_alias', 'Litter', 'DNA_isolation_method', 'age_groups_all_foodtype')]))
+
+dt_plot[, sample := gsub('_bc.*', '', sample)]
+
+dt_plot   <-  merge(dt_plot, proj_meta, by.x = 'sample', by.y = 'sample_ID', all.x=T) 
+
+dt_plot[,is.na(sample_name), by = sample][, .N, by =.(sample,V1)]
+
+
+
+dt_plot   <-  dt_plot[dog_alias != "Cefre5_full", ]
+dt_plot[dog_alias == "Cefre5_half", dog_alias := "Cefre" ]
+
+dt_plot   <-  dt_plot[dog_alias != "Cefre6_full", ]
+dt_plot[dog_alias == "Cefre6_half", dog_alias := "Cefre" ]
+
+dt_plot[,.N,dog_alias]
+
+proj_meta <-  dt_plot[,.N, by = .(dog_alias, sample, sample_name, host_diet_alias, Litter, DNA_isolation_method, age_groups_all_foodtype)]
+
+
+dt_plot[, sample_ID := paste0(dog_alias, '_', age_groups_all_foodtype)]
+
+fwrite(dt_plot, 'D:/data/Gemini/DMD/DMD_ONT_16S/DMD_FINAL_fastq_MinION_J_210_read_stats.tsv.gz', sep = '\t')
+
+```
+
+
+```{r}
+
+dt_plot   <-  try({ fread('D:/data/Gemini/DMD/DMD_ONT_16S/DMD_FINAL_fastq_MinION_J_210_read_stats.tsv.gz') })
+
+proj_meta <-  dt_plot[,.N, by = .(dog_alias, sample, sample_name, host_diet_alias, Litter, DNA_isolation_method, age_groups_all_foodtype, sample_ID)]
+
+```
+
+```{r}
+
+dt_plot[, .N, sample_ID]
+
+# Ensure numeric
+dt_plot[, length := as.numeric(length)]
+dt_plot[, mean_Q := as.numeric(mean_Q)]
+
+dt_plot <- dt_plot[sample(.N)]  # randomize draw order if you keep any point layers
+
+library(ggpubr)
+library(cowplot)
+library(ggrastr)
+library(scales)
+
+my_pal <- na.omit(colorvec) #pal_npg()(10)[-c(1:4)]
+gc()
+
+```
+
+
+
+## Number of reads below and above threshold lengths
+```{r, fig.height=25, fig.width=9}
+min_len <- 1000
+max_len <- 2000
+
+dt_plot[length >= min_len & length <= max_len, .N, by = .(sample)]
+
+
+dt_summary <- dt_plot[, .N, by = .(
+  sample,
+  category = fifelse(length < min_len, "below_min",
+              fifelse(length > max_len, "above_max", "normal"))
+)]
+
+dt_summary[, ratio := N / sum(N), by = sample]
+
+dcast(dt_summary, sample ~ category, value.var = "N", fill = 0)
+
+dcast(dt_summary, sample ~ category, value.var = "ratio", fill = 0)
+
+fwrite(dt_summary, paste0(res.dir, '/', res.dir, '_length_summary.tsv'), sep = '\t')
+```
+
+
+```{r, fig.height=25, fig.width=12}
+ggt <- cowplot::plot_grid(
+  ggplot(dt_summary, aes(x = sample, y = N, fill = category)) +
+    geom_col(position = 'identity', color = 'black') +
+    coord_flip() +
+    scale_fill_npg() +
+    theme_ipsum() +
+    theme(legend.position = 'bottom')
+  ,
+  ggplot(dt_summary, aes(x = sample, y = N, fill = category)) +
+    geom_col(position = 'fill', color = 'black') +
+    coord_flip() +
+    scale_fill_npg() +
+    theme_ipsum() +
+    theme(legend.position = 'bottom')
+  ,
+  nrow = 1, align = 'vh', axis = 'tlbr'
+)
+
+ggsave(paste0(res.dir, '/', res.dir, '_length_summary.png'), ggt, height=25, width=12)
+
+```
+
+
+## Filter kraken2 output for reads below and above threshold lengths
+```{r, eval=F, message=T}
+
+#dt_plot   <-  try({ fread('D:/data/Gemini/DMD/DMD_ONT_16S/DMD_FINAL_fastq_MinION_J_210_read_stats.tsv.gz') })
+
+#proj_meta <-  dt_plot[,.N, by = .(dog_alias, sample, sample_name, host_diet_alias, Litter, DNA_isolation_method, age_groups_all_foodtype, sample_ID)]
+
+
+min_len <- 1000
+max_len <- 2000
+
+
+dt_uni  <- dt_plot[,.(sample, read_id, length)] 
+
+dt_filt <- dt_uni[length >= min_len & length <= max_len, ]
+
+#par.dir <- "D:/data/Gemini/DMD/DMD_ONT_16S/DMD_16S_kraken2_output"
+
+par.dir <- "/mnt/d/data/Gemini/DMD/DMD_ONT_16S/DMD_16S_kraken2_output"
+
+pattern <- ".tsv.gz" 
+
+files    <- list.files(par.dir, pattern, full.names = T)
+
+filt.out_dir <- '/mnt/d/data/Gemini/DMD/DMD_ONT_16S/DMD_16S_kraken2_output_min1000.max2000'
+filt.out_dir <- 'D:/data/Gemini/DMD/DMD_ONT_16S/DMD_16S_kraken2_output_min1000.max2000'
+
+dir.create(filt.out_dir)
+
+kraken2.outfile <- files[1]
+
+import.kraken2.out <- function(kraken2.outfile, pattern, dt_filt, filt.out_dir) {
+  
+  message('importing: ', kraken2.outfile, '...' )
+   
+  base_name    <- gsub('.*\\/', '', kraken2.outfile)
+  
+  sample_name  <- gsub(pattern, '', base_name)
+  
+  filt.outfile <- paste0(filt.out_dir, '/', base_name)
+  
+  filt.outfile <- gsub('.tsv.gz', '.tsv', filt.outfile)
+  
+  kraken2.out  <- fread(kraken2.outfile)
+  
+  #colnames(kraken2.out)[4] <- c('read_id')
+  
+  #kraken2.out[, sample := sample_name]
+  #kraken2.out[, sample      := gsub('_bc.*', '', sample_name)]
+  
+  #kraken2.out <- kraken2.out[,.(read_id, sample)]
+  
+  #kraken2 <- merge(kraken2.out, 
+  #                 dt_uni, #[,.(sample, read_id, length)], 
+  #                 #by.x = c('sample_name', 'read_id'),
+  #                 by = c('sample', 'read_id'),
+  #                 , all.x=T
+  #                   )
+  
+  kraken2.filt <-  kraken2.out[V4 >= min_len & V4 <= max_len, ] # .(V1, read_id, V3, V4, V5)
+  
+  message('In ', sample_name, ', from ', nrow(kraken2.out), ' reads, only ', nrow(kraken2.filt), ' reads were kept.')
+   
+  fwrite(kraken2.filt[,], filt.outfile, sep = '\t', col.names = F)
+  
+  return(NULL)
+}
+
+kraken2.out <- rbindlist(purrr::map(files[], import.kraken2.out, pattern, dt_filt, filt.out_dir))
+# sample
+
+```
+
+
+
+
+## Summary
+```{r}
+
+# ---- N50 function
+n50 <- function(x) {
+  x <- x[is.finite(x) & x > 0]
+  x <- sort(x, decreasing = TRUE)
+  x[which(cumsum(x) >= sum(x)/2)[1]]
+}
+
+# =========================
+# 1️⃣ Per-sample summary
+# =========================
+
+sample_summary <- dt_plot[, .(
+  n_reads = .N,
+  total_bases = sum(length, na.rm = TRUE),
+  mean_len = mean(length, na.rm = TRUE),
+  median_len = median(length, na.rm = TRUE),
+  n50_len = n50(length),
+  max_len = max(length),
+  min_len = min(length),
+  mean_Q = mean(mean_Q, na.rm = TRUE),
+  median_Q = median(mean_Q, na.rm = TRUE)
+), by = .(sample, dog_alias, age_groups_all_foodtype)]
+
+
+# =========================
+# 2️⃣ Per-source summary (across samples)
+# =========================
+
+source_summary <- sample_summary[, .(
+  n_samples = .N,
+  mean_reads = mean(n_reads),
+  sd_reads = sd(n_reads),
+  mean_total_bases = mean(total_bases),
+  sd_total_bases = sd(total_bases),
+  mean_read_length = mean(mean_len),
+  sd_read_length = sd(mean_len),
+  mean_max_read_len = mean(max_len),
+  mean_min_read_len = mean(min_len),
+  mean_Q = mean(mean_Q),
+  sd_Q = sd(mean_Q)
+), by = .(dog_alias, age_groups_all_foodtype)]
+
+sample_summary
+source_summary
+
+
+
+```
+
+
+## Plots
+
+### Summary Plots
+
+#### Sample Summary
+```{r, fig.height=20, fig.width=15}
+
+#sample_summary
+
+dt <- as.data.table(sample_summary)
+
+# order samples by median length (makes the plot easier to read)
+dt[, sample := factor(sample, levels = dt[order(median_len)]$sample)]
+
+p <- ggplot(dt, aes(y = sample)) +
+
+  # dumbbell line (min -> max)
+  geom_segment(aes(x = min_len, xend = max_len, yend = sample),
+               color = "grey70", linewidth = 0.8) +
+
+  # markers
+  geom_point(aes(x = mean_len, color = "Mean"), size = 2.5) +
+  geom_point(aes(x = median_len, color = "Median"), size = 2.5) +
+  geom_point(aes(x = n50_len, color = "N50"), size = 2.5) +
+
+  # endpoints
+  geom_point(aes(x = min_len, color = "Min"), size = 1.8) +
+  geom_point(aes(x = max_len, color = "Max"), size = 1.8) +
+
+  # labels for max
+  geom_label_repel(data = dt[max_len > 5000,], aes(label = max_len, x = 4800)) +
+  
+  # xlimit
+  coord_cartesian(xlim = c(0, 5000)) +
+  
+  scale_color_manual(
+    values = c(
+      "Mean" = "#1b9e77",
+      "Median" = "#d95f02",
+      "N50" = "#7570b3",
+      "Min" = "black",
+      "Max" = "black"
+    )
+  ) +
+
+  labs(
+    x = "Read length (bp)",
+    y = "Sample",
+    color = "",
+    title = "Read length distribution summary per sample"
+  ) +
+
+  theme_bw() +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text.y = element_blank(),  # remove sample names (too many)
+    axis.ticks.y = element_blank()
+  )
+
+p
+
+ggsave(paste0(out_dir, '/', out_dir, '_sample_summary.png'), p, width = 15, height = 20, bg = 'white' )
+
+```
+
+
+#### Source Summary
+```{r, fig.height=20, fig.width=15}
+
+#sample_summary
+
+dt <- as.data.table(source_summary)
+
+dt[, sample := paste0(dog_alias, '_', age_groups_all_foodtype)]
+
+# order samples by median length (makes the plot easier to read)
+dt[, sample := factor(sample, levels = dt[order(mean_read_length )]$sample)]
+
+p <- ggplot(dt, aes(y = sample)) +
+
+  # dumbbell line (min -> max)
+  geom_segment(aes(x = mean_min_read_len, xend = mean_max_read_len, yend = sample),
+               color = "grey70", linewidth = 0.8) +
+
+  # markers
+  geom_point(aes(x = mean_read_length ,   color = "Mean"), size = 2.5) +
+  
+  # endpoints
+  geom_point(aes(x = mean_min_read_len, color = "Min"), size = 1.8) +
+  geom_point(aes(x = mean_max_read_len, color = "Max"), size = 1.8) +
+
+  # labels for max
+  geom_label_repel(data = dt[mean_max_read_len > 5000,], aes(label = round(mean_max_read_len, 0), x = 4800)) +
+  
+  # xlimit
+  coord_cartesian(xlim = c(0, 5000)) +
+  
+  scale_color_manual(
+    values = c(
+      "Mean" = "#1b9e77",
+      "Median" = "#d95f02",
+      "N50" = "#7570b3",
+      "Min" = "black",
+      "Max" = "black"
+    )
+  ) +
+
+  labs(
+    x = "Read length (bp)",
+    y = "Sample",
+    color = "",
+    title = "Read length distribution summary per Dog and Age Group"
+  ) +
+
+  theme_bw() +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    # axis.text.y = element_blank(),  # remove sample names (too many)
+    axis.ticks.y = element_blank()
+  )
+
+p
+
+
+ggsave(paste0(out_dir, '/', out_dir, '_source_summary.png'), p, width = 15, height = 12, bg = 'white' )
+
+```
+
+
+
+### Distribution of Read Lengths (0-2500 bp)
+```{r, fig.width = 30, fig.height = 30}
+
+plotfun <- function(sample_to_plot, dt_plot) {
+  
+  dt_sub <- dt_plot[sample_ID == sample_to_plot, ]
+  
+  xplot <- ggplot(dt_sub, aes(length)) +
+    geom_density(aes(fill = age_groups_all_foodtype), alpha = 0.5, n = 128) +
+    #geom_histogram(aes(fill = dna.isolation.methods), alpha = 0.5, bins = 100) +
+    scale_fill_manual(values = my_pal) +
+    scale_x_continuous(labels = label_comma(), limits = c(0, 2500)) +
+    theme_pubr() # + facet_nested_wrap(~sample_ID, ncol=10)
+  
+}
+
+
+
+samples_to_plot <- unique(proj_meta$sample_ID)
+sample_to_plot  <- samples_to_plot[1]
+
+plot_list <- purrr::map(samples_to_plot[], plotfun, dt_plot)
+
+plots     <- cowplot::plot_grid(plotlist = plot_list, align = 'hv', axis = 'tlbr', ncol = 10)
+
+ggsave(paste0(out_dir, '/', out_dir, '_DMD_ONT_16S_QC_FigXA.png'), plots, width = 30, height = 30, bg = 'white' )
+
+plots
+
+
+```
+
+
+### Distribution of Read Quality and Length (0-2000 bp) 
+
+```{r, fig.width = 12, fig.height = 9}
+
+
+sp <- ggplot(dt_plot, aes(length, mean_Q)) +
+  geom_point_rast(aes(fill = age_groups_all_foodtype), alpha = 0.8, shape = 21, color = 'black', size = 1) +
+  scale_fill_manual(values = my_pal) +
+  scale_x_continuous(labels = label_comma(), limits = c(0,2000)) +
+  labs(
+    #title = "Read quality comparison between extraction methods",
+    x = "Read Length (bp)",
+    y = "Mean Q-score"
+  ) +
+  theme_pubr()
+
+
+xplot <- ggplot(dt_plot, aes(length)) +
+  geom_density(aes(fill = age_groups_all_foodtype), alpha = 0.5, n = 128) +
+  #geom_histogram(aes(fill = dna.isolation.methods), alpha = 0.5, bins = 100) +
+  scale_fill_manual(values = my_pal) +
+  scale_x_continuous(labels = label_comma(), limits = c(0,2000)) +
+  theme_pubr() 
+
+
+yplot <- ggplot(dt_plot, aes(mean_Q)) +
+  geom_density(aes(fill = age_groups_all_foodtype), alpha = 0.5, n = 128) +
+  #geom_histogram(aes(fill = dna.isolation.methods), alpha = 0.5, bins = 100) +
+  scale_fill_manual(values = my_pal) +
+  theme_pubr() +
+  ggpubr::rotate()
+
+
+
+# Cleaning the plots
+sp <- sp + theme(legend.position = 'bottom') #+ rremove("legend")
+yplot <- yplot + clean_theme() + rremove("legend")
+xplot <- xplot + clean_theme() + rremove("legend")
+
+# Arranging the plot using cowplot
+p_count_q <- plot_grid(xplot, NULL, 
+                       sp, yplot, 
+                       ncol = 2, align = "hv",
+                       rel_widths = c(2, 1), rel_heights = c(1, 2),
+                       labels = c(sample_to_plot, '', '', ''))
+
+ggsave(paste0('Final Figures/suppfig/', 'DMD_ONT_16S_QC_0-2000.png'),
+       p_count_q, width = 12, height = 9, bg = 'white')
+
+
+p_count_q
+```
+
+
+### Distribution of Read Quality and Length
+
+```{r, fig.width = 12, fig.height = 9}
+
+
+sp <- ggplot(dt_plot, aes(length, mean_Q)) +
+  geom_point_rast(aes(fill = age_groups_all_foodtype), alpha = 0.8, shape = 21, color = 'black', size = 1) +
+  scale_fill_manual(values = my_pal) +
+  #scale_x_continuous(labels = label_comma(), limits = c(0,2000)) +
+  labs(
+    #title = "Read quality comparison between extraction methods",
+    x = "Read Length (bp)",
+    y = "Mean Q-score"
+  ) +
+  theme_pubr()
+
+
+xplot <- ggplot(dt_plot, aes(length)) +
+  geom_density(aes(fill = age_groups_all_foodtype), alpha = 0.5, n = 128) +
+  #geom_histogram(aes(fill = dna.isolation.methods), alpha = 0.5, bins = 100) +
+  scale_fill_manual(values = my_pal) +
+  #scale_x_continuous(labels = label_comma(), limits = c(0,2000)) +
+  theme_pubr() 
+
+
+yplot <- ggplot(dt_plot, aes(mean_Q)) +
+  geom_density(aes(fill = age_groups_all_foodtype), alpha = 0.5, n = 128) +
+  #geom_histogram(aes(fill = dna.isolation.methods), alpha = 0.5, bins = 100) +
+  scale_fill_manual(values = my_pal) +
+  theme_pubr() +
+  ggpubr::rotate()
+
+
+
+# Cleaning the plots
+sp <- sp + theme(legend.position = 'bottom') #+ rremove("legend")
+yplot <- yplot + clean_theme() + rremove("legend")
+xplot <- xplot + clean_theme() + rremove("legend")
+
+# Arranging the plot using cowplot
+p_count_q <- plot_grid(xplot, NULL, 
+                       sp, yplot, 
+                       ncol = 2, align = "hv",
+                       rel_widths = c(2, 1), rel_heights = c(1, 2),
+                       labels = c(sample_to_plot, '', '', ''))
+
+ggsave(paste0('Final Figures/suppfig/', 'DMD_ONT_16S_QC.png'),
+       p_count_q, width = 12, height = 9, bg = 'white')
+
+
+p_count_q
+```
+
+
+
+#### Distribution of all reads faceted
+```{r, fig.width = 20, fig.height = 40, message = T}
+
+dir.create(file.path('Final Figures', 'suppfig'))
+
+plotfun <- function(sample_to_plot, dt_plot) {
+    
+  message('Plotting ', sample_to_plot, '...')
+  
+  dt_sub <- dt_plot[dog_alias == sample_to_plot, ]
+  
+  sp <- ggplot(dt_sub, aes(length, mean_Q)) +
+    geom_point_rast(aes(fill = age_groups_all_foodtype), alpha = 0.8, shape = 21, color = 'black', size = 1) +
+    scale_fill_manual(values = my_pal) +
+    scale_x_continuous(labels = label_comma(), limits = c(0,2000)) +
+    labs(
+      #title = "Read quality comparison between extraction methods",
+      x = "Read Length (bp)",
+      y = "Mean Q-score"
+    ) +
+    theme_pubr()
+  
+  
+  xplot <- ggplot(dt_sub, aes(length)) +
+    geom_density(aes(fill = age_groups_all_foodtype), alpha = 0.5, n = 128) +
+    #geom_histogram(aes(fill = dna.isolation.methods), alpha = 0.5, bins = 100) +
+    scale_fill_manual(values = my_pal) +
+    scale_x_continuous(labels = label_comma(), limits = c(0,2000)) +
+    theme_pubr() 
+  
+  
+  yplot <- ggplot(dt_sub, aes(mean_Q)) +
+    geom_density(aes(fill = age_groups_all_foodtype), alpha = 0.5, n = 128) +
+    #geom_histogram(aes(fill = dna.isolation.methods), alpha = 0.5, bins = 100) +
+    scale_fill_manual(values = my_pal) +
+    theme_pubr() +
+    ggpubr::rotate()
+  
+  
+  
+  # Cleaning the plots
+  sp <- sp + theme(legend.position = 'bottom') #+ rremove("legend")
+  yplot <- yplot + clean_theme() + rremove("legend")
+  xplot <- xplot + clean_theme() + rremove("legend")
+  
+  # Arranging the plot using cowplot
+  p_count_q <- plot_grid(xplot, NULL, 
+                         sp, yplot, 
+                         ncol = 2, align = "hv",
+                         rel_widths = c(2, 1), rel_heights = c(1, 2),
+                         labels = c(sample_to_plot, '', '', ''))
+  
+  ggsave(paste0('Final Figures/suppfig/', sample_to_plot, '_ONT_16S_QC.png'),
+         p_count_q, width = 12, height = 9, bg = 'white')
+  
+  return(p_count_q)
+
+}
+
+samples_to_plot <- unique(proj_meta$dog_alias)
+sample_to_plot  <- samples_to_plot[1]
+
+plot_list <- purrr::map(samples_to_plot, plotfun, dt_plot)
+
+plots     <- cowplot::plot_grid(plotlist = plot_list, align = 'hv', axis = 'tlbr', ncol = 5)
+
+ggsave(paste0(out_dir, '/', out_dir, '_DMD_ONT_16S_QC_FigXC.png'), plots, width = 20, height = 40, bg = 'white' )
+
+plots
+```
+
+
+# END ANALYSIS
+
+
+# Write outputs
+```{r}
+write_tsv_from_name <- function(x, name, dir = ".", ...) {
+  fn <- file.path(dir, paste0(name, ".tsv"))
+  data.table::fwrite(x, fn, sep = "\t", ...)
+  invisible(fn)
+}
+```
+
+```{r}
+# Save
+fwrite(sample_summary, paste0(res.dir, "/", res.dir, "_sample_QC_summary.tsv"), sep = '\t')
+fwrite(source_summary, paste0(res.dir, "/", res.dir, "_source_QC_summary.tsv"), sep = '\t')
+
+
+```
+
+
+```{r}
+# save.image(paste0(res.dir, '/', res.dir, '.RData'), compress = 'xz')
+```
+
+
+
+```{r bib, include=FALSE}
+# KEEP THIS AT THE END OF THE DOCUMENT TO GENERATE A LOCAL bib FILE FOR PKGS USED
+knitr::write_bib(sub("^package:", "", grep("package", search(), value=TRUE)), file='skeleton.bib')
+```
+

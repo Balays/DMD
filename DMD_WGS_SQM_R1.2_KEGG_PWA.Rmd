@@ -1,0 +1,1988 @@
+---
+title: "Statistical Analysis of KEGG-based Functions from SqueezeMeta Results of the DMD Illumina WGS Dataset"
+author: Balázs Kakuk
+output:
+   html_document:
+      toc: TRUE
+      toc_depth: 3
+      toc_float:
+        collapsed: false
+      number_sections: TRUE
+      df_print: kable
+      code_folding: hide
+      theme: cosmo
+      
+---
+
+```{css, echo=FALSE}
+    body .main-container {
+      max-width: 90% !important;
+      width: 90% !important;
+    }
+    body {
+      max-width: 90% !important;
+      margin-left: auto;
+      margin-right: auto;
+    }
+```
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = F, fig.align = 'center', fig.height = 10, fig.width = 30, warning = T, message = T, error = F)
+
+##
+##### Import libraries and functions
+library(tidyverse)
+library(ggpubr)
+library(factoextra)
+library(FactoMineR)
+library(ggrepel)
+library(phyloseq, quietly = T)
+library(DESeq2)
+library(data.table)
+library(ggsci)
+library(hrbrthemes)
+library(ggh4x)
+library(RColorBrewer)
+library(stringr); library(stringi)
+library(purrr)
+library(reshape2)
+library(ComplexHeatmap)
+library(circlize)
+library(vegan)
+library(pairwiseAdonis)
+library("ape")
+library("ggtree")
+library(UpSetR)
+library(genefilter)
+library(viridis)
+library(networkD3)
+library(Maaslin2)
+library(cowplot)
+
+load_prev <- F
+
+if ( load_prev ) {
+  
+  res.dir      <- 'DMD_megahit_SQM_R1.2_KEGG'
+  load(paste0(res.dir,'.RData'))
+  
+}
+
+### Own functions
+misc.dir    <- 'C:/GitHub/Rlyeh/R'
+minitax.dir <- 'C:/GitHub/minitax/R'
+
+if (.Platform$OS.type!="windows") {
+
+  misc.dir  <- paste0('/mnt/', gsub(':', '/', tolower(gsub('/.*', '', misc.dir))),
+                      stri_replace_first_regex(misc.dir, '.*:\\/', '')
+  )
+
+  minitax.dir  <- paste0('/mnt/', gsub(':', '/', tolower(gsub('/.*', '', minitax.dir))),
+                         stri_replace_first_regex(minitax.dir, '.*:\\/', '')
+  )
+
+}
+
+for(f in list.files(misc.dir,    '*.R', full.names = T)) { try({source(f)}) }
+for(f in list.files(minitax.dir, '*.R', full.names = T)) { try({source(f)}) }
+
+bam.flags           <- fread(paste0(misc.dir, '/bam.flags.tsv'))
+gff_compare_classes <- fread(paste0(misc.dir, '/gff_compare.txt'))
+nproc <- 48
+
+#### ####
+
+
+#### Fonts
+library(extrafont)
+font_import('Fonts', T, F)         # May take a while
+loadfonts(device="win")
+
+
+##
+##### Metadata ####
+metadata     <- read.delim('metadata_DMD_202406.txt', sep = '\t')
+
+#metadata$sample_name <- metadata$sample_ID
+
+#metadata[, sample_ID := paste(sample_name, workflow, DB, sep = '_')]
+
+## filter for WGS ---- FOR NOW !!!
+
+## Age Groups
+metadata <- metadata %>%
+  mutate(age_groups_all_foodtype = case_when(
+    age.in.weeks >= 0 & age.in.weeks < 3.5 ~ "All_Ag1_breastmilk",
+    age.in.weeks >= 3.5 & age.in.weeks < 6 ~ "All_Ag2_breastmilk/complementary",
+    age.in.weeks >= 6 & age.in.weeks < 8 ~ "All_Ag3_transition_to_solid",
+    age.in.weeks >= 8 & age.in.weeks < 26 ~ "All_Ag4_solid_diet_halfyear",
+	  age.in.weeks >= 26 & age.in.weeks < 52 ~ "All_Ag5_solid_diet_oneyear",
+	  age.in.weeks >= 52 & age.in.weeks < 471 ~ "All_Ag6_solid_diet_after_oneyear",
+    TRUE ~ NA_character_  # Alapértelmezett érték, ha egyik feltétel sem teljesül
+  ))
+
+
+metadata$food_type   <- ifelse(str_detect(metadata$host.diet, 
+                  "Brit Care Grain Free Puppy Salmon & Potato \\+ breastmilk|Josera Family Plus \\+ breastmilk"), 
+                             "BreastMilk + CF", 
+                             ifelse(str_detect(metadata$host.diet, "breastmilk \\+ minced chicken breast"), 
+                                    "BreastMilk + BARF", 
+                                    ifelse(str_detect(metadata$host.diet, "BARF"), 
+                                           "BARF", 
+                                           ifelse(str_detect(metadata$host.diet, "breastmilk"), 
+                                                  "BreastMilk", 
+                                                  "CF"))))
+metadata$host.diet <- gsub("Euphausia Superba", "ES", metadata$host.diet)
+metadata$host.diet <- gsub("Rosa Canina", "RC", metadata$host.diet)
+metadata$host.diet <- gsub("Spirulina Platensis", "SP", metadata$host.diet)
+
+
+# add group var V1
+setDT(metadata)
+metadata[,age.in.months := round(age.in.days / 30, 0)]
+metadata[,group := .GRP, by=.(Litter, host.diet, dog_alias)]
+metadata[,group := seq_along(age.in.months), by=.(Litter, host_diet_alias, dog_alias, group)]
+
+# add group var V2
+metadata[,group := .GRP, by=.(Litter, age_groups_all_foodtype, dog_alias)]
+
+#
+metadata[,.N, group]
+
+# Add row and column var for plot
+metadata[,row.var := "1"]
+metadata[,col.var := "1"]
+
+metadata[, sample := sample_ID]
+
+setDF(metadata)
+
+
+metadata <- metadata[, -4]
+
+
+#metafilt <- metadata[metadata$library.screening.strategy != 'AMPLICON',]
+
+metafilt <- metadata
+
+metafilt[metafilt$library.screening.strategy == 'AMPLICON', 'sample_ID'] <- 
+  paste0(metafilt[metafilt$library.screening.strategy == 'AMPLICON', 'sample_ID'], '_ONT_16S')
+
+
+metafilt[metafilt$library.screening.strategy != 'AMPLICON', 'sample_ID'] <- 
+  paste0(metafilt[metafilt$library.screening.strategy != 'AMPLICON', 'sample_ID'], '_WGS')
+
+
+
+rownames(metafilt) <- metafilt$sample_ID
+
+
+metafilt$sample_ID <- metafilt$sample
+
+metafilt$sample <- rownames(metafilt)
+
+
+# Export metadata
+fwrite(metafilt, 'metadata_DMD_202503.KB.tsv', sep = '\t')
+
+
+### General settings
+
+filt.version <- ''
+filtering    <- ''
+writetables  <- T
+save.Figs    <- T
+res.dir      <- 'DMD_megahit_SQM_R1.2_KEGG'; dir.create(res.dir)
+#platforms <- c('illumina', 'PacBIO')
+
+## color palette
+alpha   <- 0.9
+pal.man <- c(brewer.pal(7, 'Set1'), brewer.pal(8, 'Accent')[c(1,2,6)], brewer.pal(8, 'Set2')[c(1,3,5,6,7)], brewer.pal(8, 'Dark2') )
+pal.man <- c(colorvec[c(8,32,12:14,17,24,1:2,4,7,5,6,3,10,11,27:28,9,29)], 'grey', 'black')
+pal.man <- alpha(c(pal.man, pal.man), alpha)
+
+## taxonomic ranks
+ranks <- c("superkingdom", "phylum", "class", "order", "family", "genus", "species")
+
+### minitax settings
+## Databse
+db <- 'all_NCBI_genomes'
+db.dir <- 'C:/data/databases/all_NCBI_genomes'
+## Genome Size normalization?
+NormToGenomeSize <- F
+NormFunction     <- 'mean'
+## MAPQ filtering ?
+mapq.filt <- NA #  1:59 # 
+## Filtering samples
+filter.samples.pattern <- 'LCA|Undetermined|SpeciesEstimate'  ### filter out LCA method
+
+
+## Exclude unclassified reads?
+exclude.unclass <- T
+
+### Omit very low readcount taxa
+abund.threshold <- 10 ## sum across all samples
+## Omit very low read count samples
+min.read.count  <- 1000
+
+## Omit very low abundance taxa 
+# filter out species in each sample with lower than 1 read per 10,000 reads
+min_species_ratio_filter <- 0.00001
+
+
+### Gold Standard Settings
+cami.lineage <- 'db'
+add.GS.taxa <- F ## add all GS taxa to the barplots and the correlation plots?
+zymo.GS <- read_delim('standards/zymo_6331_composition.txt')
+GS_name <- 'GS_reference'
+GS_nr   <- 1
+just_GS <- T
+vars <- 'platform' #('project') # c('DNA_isolation_method', 'db', 'workflow', 'method', 
+glom_spec <- T
+consider.euk <- T
+count_multiplier <- 100000
+count_colname    <- 'Genome Copy'
+
+
+## Top/core taxon selection method
+top <- 25
+top.taxa.method  = 'individual'
+top.taxa.overlap = 'mean'
+
+
+## Fix taxa
+crop_taxa <- NULL # 'Veillonella rogosae|Prevotella corporis'
+
+genera_to_glom <- NULL # data.frame(
+#  glom= c('Veillonella', 'Faecalibacterium', 'Prevotella'),
+#  to  = c('Veillonella rogosae','Faecalibacterium prausnitzii', 'Prevotella corporis')) ## NULL
+
+species_to_glom <- NULL # data.frame(
+#  glom= c('Bacteroides fragilis', 'Bacteroides fragilis CAG:47', 'Bacteroides fragilis_A', "Secundilactobacillus pentosiphilus", "Clostridium hathewayi CAG:224"),
+#  to  = c(rep('Bacteroides fragilis', 3), 'Lactobacillus pentosiphilus', 'Hungatella hathewayi' )) ## NULL
+
+
+dir.create(paste0(res.dir,  "/ORA_outputs/"))
+```
+
+
+
+# Notes
+
+- Many samples of several differnt dogs were taken
+- The Dogs are from 3 differnt Litters
+- WGS libraries were generated and sequenced with an Illumina MySeq
+- The reads were then filtered, trimmed and merged using *fastp*
+- SqueezeMeta was run on them
+
+```{r, eval=F}
+library(SQMtools)
+
+sqm.all <- readRDS('DMD_megahit_SQM_with_metadata.rds')
+
+#### MAKE PS OBJECT FROM SQM OBJECT
+metadata <- rownames.from.1st.col(data.frame(sqm.all$metadata))
+rownames(metadata) <- metadata$sample_ID
+
+
+ps.all <- SQM_to_phyloseq(
+  SQM      = sqm.all,          # the object from step 2
+  features = "KEGG",      # any rank in sqm$taxa, e.g. "species","phylum",…
+  count    = "abund"      # raw read counts; use "tpm","percent",… if preferred
+  ,md       = metadata            # omit if you have no extra metadata
+
+)
+
+#### CORRECT SAMPLE NAMES
+sample_names(ps.all) <- paste0(sample_names(ps.all), '_WGS')
+ps.all@sam_data$sample  <- sample_names(ps.all)
+
+sample_data(ps.all)$age_groups_all_foodtype <-
+  factor(sample_data(ps.all)$age_groups_all_foodtype)
+
+
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+
+
+#### Add 'unknown' to empty taxtable cells
+taxtab[taxtab == '' ] <- 'unknown'
+
+
+#### Add KEGG KO Number as tax level
+taxtab$KEGG_KO <- rownames(taxtab)
+
+ps.all <- phyloseq(otu_table(as.matrix(otutab), taxa_are_rows = T),
+                   tax_table(as.matrix(taxtab)),
+                   sample_data(metadata) )
+
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+```
+
+
+```{r, eval=F}
+
+#### Export PS Object
+PS_outfile = 'DMD_megahit_KEGG_PS_from_SQM.rds'
+
+saveRDS(ps.all, PS_outfile)
+
+```
+
+
+```{r, eval=T}
+
+#### Import PS Object
+PS_outfile = 'DMD_megahit_KEGG_PS_from_SQM_TPM.rds'
+
+ps.all <- readRDS( PS_outfile)
+
+
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+
+```
+
+
+
+
+## Filter samples based on total read count
+```{r, }
+samples.to.keep <- colnames(
+  as.data.frame(otutab[,colSums(otutab) >= min.read.count])
+)
+
+message("The following samples were filtered out, because they had a read count less than ", abund.threshold, ": \n", 
+        paste0(setdiff(sample_names(ps.all),  samples.to.keep), collapse = '\n'))
+
+ps.all <- prune_samples(samples.to.keep, ps.all)
+
+
+#abundance_threshold <- 1
+#filter_func <- filterfun(function(x) sum(x) > abundance_threshold)
+#ps.all <- filter_taxa(ps.all, filter_func, prune = TRUE)
+
+
+metadata <- data.frame(sample_data(ps.all))
+otutab   <- data.frame(otu_table(ps.all))
+taxtab   <- data.frame(tax_table(ps.all))
+
+
+```
+
+
+## Merge age_groups_all_foodtype into 3 groups
+```{r}
+
+metadata[metadata$age_groups_all_foodtype %in% c('All_Ag4_solid_diet_halfyear',
+                                               'All_Ag5_solid_diet_oneyear',
+                                               'All_Ag6_solid_diet_after_oneyear'),
+        "age_groups_all_foodtype" ] <- 'All_Ag4_solid_diet'
+
+
+ps.all@sam_data <- sample_data(metadata)
+
+metafilt <- metadata
+```
+
+
+
+# Import R1-2 SQM Run
+
+## Import SQM
+```{r, eval=F}
+library(SQMtools)
+
+sqm.all <- readRDS('SQM_WGS_R1.2/DMD_WGS_SM_final.rds')
+```
+
+
+```{r, eval=F}
+sqm.all$misc$samples <- gsub('.*_DMD', 'DMD', sqm.all$misc$samples)
+```
+
+
+```{r, eval=F}
+meta_R1.2 <- data.frame(sample_ID = sqm.all$misc$samples)
+
+#meta_R1.2$sample_ID <- gsub('.*_DMD', 'DMD', meta_R1.2$sample)
+
+#meta_R1.2$sample <- pgsub('.*_DMD', 'DMD', meta_R1.2$sample)
+
+meta_R1.2 <- merge(meta_R1.2, metafilt, by = 'sample_ID', all.x = T)
+
+setDT(meta_R1.2)
+
+meta_R1.2[is.na(sample), sample := sample_ID]
+
+meta_R1.2 <- meta_R1.2[!grepl('ONT_16S', sample), ]
+
+setdiff(meta_R1.2$sample_ID, sqm.all$misc$samples)
+
+
+#all.equal(meta_R1.2$sample_ID, sqm.all$misc$samples)
+
+setDF(meta_R1.2)
+
+rownames(meta_R1.2) <- meta_R1.2$sample_ID
+
+
+meta_R1.2 <- meta_R1.2[sqm.all$misc$samples, ]
+
+
+sqm.all$metadata <- meta_R1.2
+
+
+meta_R1.2 <- sqm.all$metadata
+
+
+all.equal(rownames(meta_R1.2), sqm.all$misc$samples)
+
+
+```
+
+
+
+
+### Has to be done only once
+```{r, eval=F}
+#### MAKE PS OBJECT FROM SQM OBJECT
+metadata <-  data.frame(sqm.all$metadata) # rownames.from.1st.col( data.frame(sqm.all$metadata) )
+#rownames(metadata) <- metadata$sample_ID
+
+#setdiff(sqm.all$misc$samples, rownames(metadata))
+
+ps.all <- SQM_to_phyloseq(
+  SQM      = sqm.all,          # the object from step 2
+  features = "KEGG",      # any rank in sqm$taxa, e.g. "species","phylum",…
+  count    = "abund"      # raw read counts; use "tpm","percent",… if preferred
+  ,md       = NULL            # omit if you have no extra metadata
+
+)
+
+sample_names(ps.all) <- gsub('.*_DMD', 'DMD', sample_names(ps.all))
+```
+
+
+```{r, eval=F}
+
+meta_R1.2 <- data.frame(sample_ID = sample_names(ps.all))
+
+#meta_R1.2$sample <- pgsub('.*_DMD', 'DMD', meta_R1.2$sample)
+
+meta_R1.2 <- merge(meta_R1.2, metafilt, by = 'sample_ID', all.x = T)
+
+setDT(meta_R1.2)
+
+meta_R1.2[is.na(sample), sample := sample_ID]
+
+meta_R1.2 <- meta_R1.2[!grepl('ONT_16S', sample), ]
+
+setdiff(meta_R1.2$sample_ID, sample_names(ps.all))
+
+
+#all.equal(meta_R1.2$sample_ID, sqm.all$misc$samples)
+
+setDF(meta_R1.2)
+
+rownames(meta_R1.2) <- meta_R1.2$sample_ID
+
+
+meta_R1.2 <- meta_R1.2[sample_names(ps.all), ]
+
+
+ps.all@sam_data  <- sample_data(meta_R1.2)
+
+
+```
+
+
+```{r, eval=F}
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+
+
+#### CORRECT RANK LEVELS
+# colnames(taxtab) <- ranks
+
+ps.all   <- phyloseq(otu_table(as.matrix(otutab), taxa_are_rows = T),
+                     tax_table(as.matrix(taxtab)),
+                     sample_data(metadata))
+
+####
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+```
+
+
+
+## Filter for WGS samples
+*one sample is missing! "DMD_C_PF1_220123_WGS"*
+```{r}
+
+### filter
+samples.to.keep <- plyr::rbind.fill(rownames(
+  metadata[metadata$target.subfragment == 'whole genom', ]
+))
+
+ps.all <- prune_samples(samples.to.keep, ps.all)
+
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+
+metafilt <- metadata
+```
+
+
+
+## Merge age_groups_all_foodtype into 3 groups
+```{r}
+
+metadata[metadata$age_groups_all_foodtype %in% c('All_Ag4_solid_diet_halfyear',
+                                                 'All_Ag5_solid_diet_oneyear',
+                                                 'All_Ag6_solid_diet_after_oneyear'),
+        "age_groups_all_foodtype" ] <- 'All_Ag4_solid_diet'
+
+
+ps.all@sam_data <- sample_data(metadata)
+
+metafilt <- metadata
+```
+
+
+
+## Export
+
+```{r, eval=F}
+
+#### Export PS Object
+PS_outfile = 'DMD_megahit_KEGG_PS_from_SQM_R1.2.rds'
+
+saveRDS(ps.all, PS_outfile)
+
+```
+
+
+## Import -->> Start from here !
+
+```{r, eval=T}
+
+#### Import PS Object
+PS_outfile = 'DMD_megahit_KEGG_PS_from_SQM_R1.2.rds'
+
+ps.all <- readRDS( PS_outfile)
+
+
+otutab   <- data.frame(otu_table  (ps.all))
+taxtab   <- data.frame(tax_table  (ps.all))
+metadata <- data.frame(sample_data(ps.all))
+
+metafilt <- metadata
+```
+
+
+
+
+## Export data
+```{r}
+saveRDS(ps.all,  paste0(res.dir, '/', res.dir, '_PS.rds'))
+
+fwrite(metadata, paste0(res.dir,  '/', res.dir, '_metadata.tsv'), sep = '\t', row.names = T)
+fwrite(otutab,   paste0(res.dir,  '/', res.dir, '_otutab.tsv'),   sep = '\t', row.names = T)
+fwrite(taxtab,   paste0(res.dir,  '/', res.dir, '_taxtab.tsv'),   sep = '\t', row.names = T)
+
+
+#ps_data <- merge(otutab, dmd[-1,], by='taxonomy')
+
+save.image(paste0(res.dir,'.RData'))
+
+
+##
+#saveRDS(prune_samples(metadata$sample[metadata$target.subfragment == 'rrnDB_norm'], ps.all),   paste0(res.dir, '/', res.dir, '_rrnDB_norm_PS.rds'))
+#saveRDS(prune_samples(metadata$sample[metadata$target.subfragment == 'V1-V9'], ps.all),        paste0(res.dir, '/', res.dir, '_V1-V9_PS.rds'))
+#saveRDS(prune_samples(  metadata$sample[metadata$target.subfragment == 'whole genom'],   ps.all),  paste0(res.dir, '/', res.dir, '_whole genom_PS.rds'))
+
+
+```
+
+
+
+
+
+
+# START ANALYSIS
+
+# PWA
+```{r}
+# Install once (commented out)
+# BiocManager::install(c("phyloseq", "DESeq2", "clusterProfiler",
+#                        "KEGGREST", "enrichplot", "pathview", "dplyr", "tibble"))
+
+library(phyloseq)      # PS object manipulation
+library(DESeq2)        # differential testing
+library(clusterProfiler)  # ORA & GSEA
+library(enrichplot)    # dotplot, ridgeplot, etc.
+library(pathview)      # KEGG map overlay
+library(dplyr)
+library(tibble)
+
+```
+
+
+```{r}
+#--- 0.  Load your phyloseq object -------------------------------------------
+ps_kegg <- ps.all     # <- replace with your path
+```
+
+```{r}
+#is.na(ps_kegg@sam_data$age_groups_all_foodtype)
+ps_kegg@sam_data$age_groups_all_foodtype <- gsub('\\/', '.', ps_kegg@sam_data$age_groups_all_foodtype)
+unique(ps_kegg@sam_data$age_groups_all_foodtype)
+```
+
+```{r}
+source('KEGG_ORA.R')
+```
+
+
+
+# KEGG Pathway and Module Enrichment Analyses Against the All_Ag1_breastmilk group
+
+## All_Ag2_breastmilk.complementary VS All_Ag1_breastmilk
+```{r, fig.height=20, fig.width=30}
+lvl       <- "All_Ag2_breastmilk.complementary"
+ref_level <- "All_Ag1_breastmilk"
+contrast  <- paste0(lvl, "_vs_", ref_level)
+```
+
+```{r, fig.height=20, fig.width=30}
+# Run ORA on every group vs Ag1, add GSEA if you wish
+plotlist <- ora_kegg_all_vs_ref(ps_kegg,
+                                group_var   = "age_groups_all_foodtype",
+                                comp_levels = lvl, # "All_Ag2_breastmilk.complementary",
+                                ref_level   = ref_level, #"All_Ag1_breastmilk",
+                                outdir      = paste0(res.dir,  "/ORA_outputs"),
+                                run_gsea    = TRUE,
+                                top_n_pathview = 10 )
+
+```
+
+
+```{r, fig.height=20, fig.width=30}
+dir.create(file.path(res.dir, "ORA_outputs", contrast), recursive = TRUE, showWarnings = FALSE)
+saveRDS(plotlist, paste0(res.dir,  "/ORA_outputs/", contrast, '/ora_kegg_plotlist.rds'))
+
+plotlist <- readRDS(paste0(res.dir,  "/ORA_outputs/", contrast, '/ora_kegg_plotlist.rds'))
+
+plotlist_Ag2_vs_Ag1 <- plotlist
+```
+
+### plots
+```{r, fig.height=20, fig.width=30}
+plots <- plotlist[[lvl]]
+plots <- Filter(Negate(is.null), plots)
+cowplot::plot_grid(plotlist = plots, ncol = 2)
+
+```
+
+### move files to location
+```{r, eval=T}
+
+ora.files <- list.files('.', 'ko.*.*')
+
+file.rename(
+  ora.files,
+  paste0(res.dir,  "/ORA_outputs/",  contrast, '/', ora.files)
+)
+  
+```
+
+### import back data
+```{r}
+objects.RDS <- readRDS(file = file.path(paste0(res.dir,  "/ORA_outputs/", contrast, "/", "objects.RDS")) )
+
+res_dt   = objects.RDS$res_dt
+ORA_path = data.table(data.frame(objects.RDS$ORA_path))
+ORA_mod  = data.table(data.frame(objects.RDS$ORA_mod))
+
+
+res_dt[  , comparison := 'Ag2_vs_Ag1']
+ORA_path[, comparison := 'Ag2_vs_Ag1']
+ORA_mod[ , comparison := 'Ag2_vs_Ag1']
+
+res_dt_Ag2_vs_Ag1   <- res_dt
+ORA_path_Ag2_vs_Ag1 <- ORA_path
+ORA_mod_Ag2_vs_Ag1  <- ORA_mod
+
+
+```
+
+
+
+
+## All_Ag3_transition_to_solid VS All_Ag2_breastmilk.complementary
+```{r, fig.height=20, fig.width=30}
+lvl       <- "All_Ag3_transition_to_solid"
+ref_level <- "All_Ag2_breastmilk.complementary"
+contrast  <- paste0(lvl, "_vs_", ref_level)
+```
+
+```{r, fig.height=20, fig.width=30}
+# Run ORA on every group vs Ag1, add GSEA if you wish
+plotlist <- ora_kegg_all_vs_ref(ps_kegg,
+                                group_var   = "age_groups_all_foodtype",
+                                comp_levels = lvl, # "All_Ag3_transition_to_solid",
+                                ref_level   = ref_level, # "All_Ag2_breastmilk.complementary",
+                                outdir      = paste0(res.dir,  "/ORA_outputs"),
+                                run_gsea    = TRUE,
+                                top_n_pathview = 10 )
+
+```
+
+```{r, fig.height=20, fig.width=30}
+dir.create(file.path(res.dir, "ORA_outputs", contrast), recursive = TRUE, showWarnings = FALSE)
+saveRDS(plotlist, paste0(res.dir,  "/ORA_outputs/", contrast, '/ora_kegg_plotlist.rds'))
+
+plotlist <- readRDS(paste0(res.dir,  "/ORA_outputs/", contrast, '/ora_kegg_plotlist.rds'))
+plotlist_Ag3_vs_Ag2 <- plotlist
+```
+
+### plots
+```{r, fig.height=20, fig.width=30}
+plots <- plotlist[[lvl]]
+plots <- Filter(Negate(is.null), plots)
+cowplot::plot_grid(plotlist = plots, ncol = 2)
+
+```
+
+### move files to location
+```{r, eval=T}
+
+ora.files <- list.files('.', 'ko.*.*')
+
+file.rename(
+  ora.files,
+  paste0(res.dir,  "/ORA_outputs/",  contrast, '/', ora.files)
+)
+  
+```
+
+### import back data
+```{r}
+objects.RDS <- readRDS(file = file.path(paste0(res.dir,  "/ORA_outputs/", contrast, "/", "objects.RDS")) )
+
+res_dt   = objects.RDS$res_dt
+ORA_path = data.table(data.frame(objects.RDS$ORA_path))
+ORA_mod  = data.table(data.frame(objects.RDS$ORA_mod))
+
+
+res_dt[  , comparison := 'Ag3_vs_Ag2']
+ORA_path[, comparison := 'Ag3_vs_Ag2']
+ORA_mod[ , comparison := 'Ag3_vs_Ag2']
+
+res_dt_Ag3_vs_Ag2   <- res_dt
+ORA_path_Ag3_vs_Ag2 <- ORA_path
+ORA_mod_Ag3_vs_Ag2  <- ORA_mod
+
+
+```
+
+
+
+## All_Ag4_solid_diet VS All_Ag3_transition_to_solid
+```{r, fig.height=20, fig.width=30}
+lvl       <- "All_Ag4_solid_diet"
+ref_level <- "All_Ag3_transition_to_solid"
+contrast  <- paste0(lvl, "_vs_", ref_level)
+```
+
+```{r, fig.height=20, fig.width=30}
+# Run ORA on every group vs Ag1, add GSEA if you wish
+plotlist <- ora_kegg_all_vs_ref(ps_kegg,
+                                group_var   = "age_groups_all_foodtype",
+                                comp_levels = lvl, #"All_Ag4_solid_diet",
+                                ref_level   = ref_level, #"All_Ag3_transition_to_solid",
+                                outdir      = paste0(res.dir,  "/ORA_outputs"),
+                                run_gsea    = TRUE,
+                                top_n_pathview = 10 )
+
+```
+
+```{r, fig.height=20, fig.width=30}
+dir.create(file.path(res.dir, "ORA_outputs", contrast), recursive = TRUE, showWarnings = FALSE)
+saveRDS(plotlist, paste0(res.dir,  "/ORA_outputs/", contrast, '/ora_kegg_plotlist.rds'))
+
+plotlist <- readRDS(paste0(res.dir,  "/ORA_outputs/", contrast, '/ora_kegg_plotlist.rds'))
+plotlist_Ag4_vs_Ag3 <- plotlist
+```
+
+### plots
+```{r, fig.height=20, fig.width=30}
+plots <- plotlist[[lvl]]
+plots <- Filter(Negate(is.null), plots)
+cowplot::plot_grid(plotlist = plots, ncol = 2)
+
+```
+
+### move files to location
+```{r, eval=T}
+
+ora.files <- list.files('.', 'ko.*.*')
+
+file.rename(
+  ora.files,
+  paste0(res.dir,  "/ORA_outputs/",  contrast, '/', ora.files)
+)
+  
+```
+
+### import back data
+```{r}
+objects.RDS <- readRDS(file = file.path(paste0(res.dir,  "/ORA_outputs/", contrast, "/", "objects.RDS")) )
+
+res_dt   = objects.RDS$res_dt
+ORA_path = data.table(data.frame(objects.RDS$ORA_path))
+ORA_mod  = data.table(data.frame(objects.RDS$ORA_mod))
+
+
+res_dt[  , comparison := 'Ag4_vs_Ag3']
+ORA_path[, comparison := 'Ag4_vs_Ag3']
+ORA_mod[ , comparison := 'Ag4_vs_Ag3']
+
+res_dt_Ag4_vs_Ag3   <- res_dt
+ORA_path_Ag4_vs_Ag3 <- ORA_path
+ORA_mod_Ag4_vs_Ag3  <- ORA_mod
+
+
+```
+
+
+
+## Combine Tables
+```{r}
+res_dt_all <- rbind(
+    res_dt_Ag2_vs_Ag1,
+    res_dt_Ag3_vs_Ag2,
+    res_dt_Ag4_vs_Ag3
+)
+
+
+ORA_path_all <- rbind(
+    ORA_path_Ag2_vs_Ag1,
+    ORA_path_Ag3_vs_Ag2,
+    ORA_path_Ag4_vs_Ag3
+)
+
+
+ORA_mod_all <- rbind(
+    ORA_mod_Ag2_vs_Ag1,
+    ORA_mod_Ag3_vs_Ag2,
+    ORA_mod_Ag4_vs_Ag3
+)
+```
+
+
+```{r}
+f_res   <- paste0(res.dir,  "/ORA_outputs/res_dt_all.tsv")   # "res_dt_all.tsv"
+f_mod   <- paste0(res.dir,  "/ORA_outputs/ORA_mod_all.tsv") # "ORA_mod_all.tsv"
+f_path  <- paste0(res.dir,  "/ORA_outputs/ORA_path_all.tsv")  # "ORA_path_all.tsv"
+
+
+fwrite(res_dt_all,   f_res,  sep = '\t') 
+fwrite(ORA_path_all, f_path, sep = '\t')
+fwrite(ORA_mod_all,  f_mod,  sep = '\t')
+
+```
+
+
+
+
+# Combined Plots
+
+```{r}
+
+library(data.table)
+library(ggplot2)
+
+
+suppressWarnings({
+  have_ipsum  <- requireNamespace("hrbrthemes", quietly = TRUE)
+  have_grepel <- requireNamespace("ggrepel",    quietly = TRUE)
+})
+theme_base <- if (have_ipsum) hrbrthemes::theme_ipsum(base_size = 12) else theme_minimal(base_size = 12)
+
+
+
+f_res   <- paste0(res.dir,  "/ORA_outputs/res_dt_all.tsv")   # "res_dt_all.tsv"
+f_mod   <- paste0(res.dir,  "/ORA_outputs/ORA_mod_all.tsv") # "ORA_mod_all.tsv"
+f_path  <- paste0(res.dir,  "/ORA_outputs/ORA_path_all.tsv")  # "ORA_path_all.tsv"
+
+
+res_dt_all   <- fread(f_res  ) 
+ORA_path_all <- fread(f_path ) # f_path
+ORA_mod_all  <- fread(f_mod  ) # f_mod
+
+```
+
+
+## Pathway dotlpot: FoldEnrichment and RichFactor
+```{r, fig.width=20, fig.height=12}
+
+ggd_p <- ggplot(ORA_path_all[], #Count >= 10, ], 
+       aes(x = Description, y = FoldEnrichment, 
+           size = Count, fill = RichFactor)) +
+  geom_point(shape = 21) +
+  geom_segment(aes(xend = Description, yend = FoldEnrichment, 
+        colour = RichFactor, size = 1), 
+        show.legend = F) +
+  scale_fill_viridis() +
+  #scale_y_continuous() +
+  #scale_fill_gradient2(low = "#3B6FB6", high = "#D24A4A", mid = "#F1F1F1", midpoint = 0) +
+  coord_flip() +
+  theme_base +
+  theme(strip.text = element_text(face = "bold")) +
+  facet_nested_wrap(~comparison, nrow = 1, scales = 'free')
+
+ggd_p
+```
+
+
+## Pathway dotlpot: FoldEnrichment and RichFactor
+```{r, fig.width=16, fig.height=12}
+
+ggplot(ORA_path_all[Count >= 10, ], 
+       aes(x = FoldEnrichment, y = RichFactor, 
+           size = Count, fill = comparison)) +
+  geom_point(shape = 21) +
+  scale_fill_viridis_d() +
+  scale_y_continuous() +
+  coord_flip() +
+  theme_base 
+  # + facet_wrap(~comparison, nrow = 1)
+
+```
+
+
+## Module dotlpot: FoldEnrichment and RichFactor
+```{r, fig.width=20, fig.height=12}
+
+ggd_m <- ggplot(ORA_mod_all[], #Count >= 10, ], 
+       aes(x = Description, y = FoldEnrichment, 
+           size = Count, fill = RichFactor)) +
+  geom_point(shape = 21) +
+  geom_segment(aes(xend = Description, yend = FoldEnrichment, 
+        colour = RichFactor, size = 1), 
+        show.legend = F) +
+  scale_fill_viridis() +
+  #scale_y_continuous() +
+  #scale_fill_gradient2(low = "#3B6FB6", high = "#D24A4A", mid = "#F1F1F1", midpoint = 0) +
+  coord_flip() +
+  theme_base +
+  theme(strip.text = element_text(face = "bold")) +
+  facet_nested_wrap(~comparison, nrow = 1, scales = 'free')
+
+ggd_m
+```
+
+
+## Module dotlpot: FoldEnrichment and RichFactor
+```{r, fig.width=16, fig.height=12}
+
+ggplot(ORA_mod_all, #[Count >= 10, ], 
+       aes(x = FoldEnrichment, y = RichFactor, 
+           size = Count, fill = comparison)) +
+  geom_point(shape = 21) +
+  scale_fill_viridis_d() +
+  scale_y_continuous() +
+  coord_flip() +
+  theme_base 
+  # + facet_wrap(~comparison, nrow = 1)
+
+```
+
+
+## cNET plot  
+```{r, eval=F}
+# ---- cnet-style plot from a combined enrichKEGG TSV + DESeq KO table ----
+# Requires: data.table, ggraph, tidygraph, ggplot2
+
+library(data.table)
+library(ggplot2)
+library(ggraph)
+library(tidygraph)
+
+ora <- copy(ORA_path_all)      # your combined pathway ORA (has columns ID, Description, geneID, p.adjust, comparison)
+res <- copy(res_dt_all)        # KO-level log2FC, includes 'KO' and 'contrast' (same labels as 'comparison')
+
+alpha <- 0.05
+contrast_of_interest <- "Ag2_vs_Ag1"  # change as needed
+top_n <- 10                            # how many pathways to include
+
+# 1) Subset to one contrast and pick top significant pathways
+sub <- ora[comparison == contrast_of_interest & p.adjust <= alpha]
+if (!nrow(sub)) stop("No significant pathways for this contrast.")
+
+# rank by effect/strength; use -log10(p.adjust) then Count
+sub[, mlog10 := -log10(p.adjust + 1e-300)]
+setorder(sub, -mlog10, -Count)
+sub <- sub[1:min(top_n, .N)]
+
+# 2) Expand KO membership
+split_ids <- function(x) ifelse(is.na(x) | x == "", character(), unlist(strsplit(gsub("[,;]", "/", x), "/", fixed = TRUE)))
+edges <- sub[, .(KO = split_ids(geneID)), by = .(ID, Description)]
+edges <- unique(edges[nchar(KO) > 0])
+
+# 3) Attach KO fold changes for node coloring
+fc_map <- res[contrast == contrast_of_interest, .(KO, log2FoldChange = as.numeric(log2FoldChange))]
+edges <- merge(edges, fc_map, by = "KO", all.x = TRUE)
+
+# 4) Build node table (terms + KOs)
+term_nodes <- unique(edges[, .(name = ID, label = Description, type = "term")])
+ko_nodes   <- unique(edges[, .(name = KO,  label = KO,          type = "KO", log2FC = log2FoldChange)])
+nodes <- rbindlist(list(term_nodes, ko_nodes), fill = TRUE)
+
+# 5) Build edge table (term -> KO)
+edge_dt <- edges[, .(from = ID, to = KO)]
+
+# 6) Graph & plot
+g <- tbl_graph(nodes = nodes, edges = edge_dt, directed = FALSE)
+p <- ggraph(g, layout = "fr") +
+  geom_edge_link(alpha = 0.25) +
+  geom_node_point(aes(shape = type, size = ifelse(type == "term", 6, 2),
+                      color = ifelse(type == "KO", log2FC, NA_real_))) +
+  scale_shape_manual(values = c(term = 21, KO = 16)) +
+  scale_color_gradient2(low = "#3B6FB6", mid = "#F1F1F1", high = "#D24A4A", midpoint = 0,
+                        na.value = "grey60", name = "KO log2FC") +
+  geom_node_text(data = ~subset(.x, type == "term"),
+                 aes(label = label), fontface = "bold", repel = TRUE, size = 3.2) +
+  labs(title = paste0("CNET-style network — ", contrast_of_interest),
+       subtitle = paste0("Top ", min(top_n, nrow(sub)), " KEGG pathways (p.adj ≤ ", alpha, ")"),
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "right",
+        panel.grid = element_blank())
+
+ggsave(paste0("cnet_like_", contrast_of_interest, ".png"), p, width = 9, height = 7, dpi = 300)
+
+p
+```
+
+
+```{r}
+
+objects <- list.files('DMD_megahit_SQM_R1.2_KEGG/ORA_outputs', "objects.RDS", recursive = T, full.names = T)
+
+ORA_path_Ag2_vs_Ag1 <- readRDS(objects[1])[[2]]
+ORA_path_Ag3_vs_Ag2 <- readRDS(objects[2])[[2]]
+ORA_path_Ag4_vs_Ag3 <- readRDS(objects[3])[[2]]
+
+res_dt_Ag2_vs_Ag1   <- readRDS(objects[1])[[1]]
+res_dt_Ag3_vs_Ag2   <- readRDS(objects[2])[[1]]
+res_dt_Ag4_vs_Ag3   <- readRDS(objects[3])[[1]]
+
+
+#res_dt <- ORA_path_Ag2_vs_Ag1@result
+
+#ggtangle::cnetplot(ORA_path_Ag2_vs_Ag1, showCategory = 10, size_category = 2, foldChange = ORA_path_Ag2_vs_Ag1@result$FoldEnrichment) + 
+#    scale_color_gradient2(name='log2FoldChange', low='darkgreen', high='firebrick')
+
+
+```
+
+
+### Pathways
+```{r, fig.width=34, fig.height=14}
+
+levs <- c('All_Ag1_breastmilk', 'All_Ag2_breastmilk.complementary', 'All_Ag3_transition_to_solid', 'All_Ag4_solid_diet')
+
+ggc_p <- cowplot::plot_grid(
+  plotlist_Ag2_vs_Ag1$All_Ag2_breastmilk.complementary$cnet_path,
+  plotlist_Ag3_vs_Ag2$All_Ag3_transition_to_solid$cnet_path,
+  plotlist_Ag4_vs_Ag3$All_Ag4_solid_diet$cnet_path,
+  labels = c('Ag2_vs_Ag1', 'Ag3_vs_Ag2', 'Ag4_vs_Ag3'),
+  nrow   = 1
+)
+
+ggc_p
+```
+
+
+```{r, fig.width=25, fig.height=18}
+cowplot::plot_grid(ggc_p, ggd_p, ncol=1)
+```
+
+
+
+### Modules
+```{r}
+
+ggc_m <- cowplot::plot_grid(
+  plotlist_Ag2_vs_Ag1$All_Ag2_breastmilk.complementary$cnet_mod,
+  plotlist_Ag3_vs_Ag2$All_Ag3_transition_to_solid$cnet_mod,
+  plotlist_Ag4_vs_Ag3$All_Ag4_solid_diet$cnet_mod,
+  labels = c('a', 'b', 'c'),
+  nrow = 1
+)
+
+ggc_m
+```
+
+
+
+```{r, fig.width=25, fig.height=18}
+cowplot::plot_grid(ggc_m, ggd_m, ncol=1)
+```
+
+
+
+## Chord
+```{r, eval=F}
+library(patchwork)
+library('genekitr')
+
+setnames(ORA_path_all, 'FoldEnrichment', 'FoldEnrich')
+
+plot_data <- copy(ORA_path_all)
+plot_data[, Description := paste0(Description, '_', .GRP), by = ID]
+plot_data[, geneID_symbol := ID]
+
+#show_gene = c('JUN','SOX2','CD24','TLR4')
+p1 <- plotEnrich(plot_data[comparison == 'Ag2_vs_Ag1']
+                 , plot_type = "genechord" 
+                 ,show_gene = show_gene
+                 ) +
+  ggplot2::theme(legend.position = "none")
+
+p2 <- plotEnrich(ego, plot_type = "genechord", 
+                 show_gene = show_gene, 
+                 fold_change = logfc,
+                 gene_space = 0.5)
+p1 + p2 + plot_annotation(tag_levels = "A")
+```
+
+
+
+## KO l2FC with Pathways and Modules
+
+```{r}
+# ---- READ DATA -------------------------------------------------------------------
+res  <- copy(res_dt_all)
+oraM <- copy(ORA_mod_all)
+oraP <- copy(ORA_path_all)
+
+
+# ===== Cross-contrast figures from DESeq KO + KEGG ORA (modules or pathways) =====
+# Requires: data.table, ggplot2, ggrepel (optional), hrbrthemes (optional)
+# Files expected: res_dt_all.tsv, ORA_mod_all.tsv, ORA_path_all.tsv
+# ----------------------------------------------------------------------------------
+
+# ---- USER SETTINGS ----
+alpha   <- 0.05                  # adj. p cutoff for ORA significance
+top_n   <- 25                    # how many terms to visualize
+outdir  <- paste0(res.dir,  "/ORA_outputs") #"figs"
+dir.create(outdir, showWarnings = FALSE)
+
+# Helper to infer the contrast column (values like "Ag1_vs_Ag2")
+infer_contrast_col <- function(DT) {
+  ch <- names(DT)
+  cand <- ch[DT[, vapply(.SD, function(x) is.character(x) && any(grepl("_vs_", x, fixed=TRUE), na.rm=TRUE), logical(1)), .SDcols=ch]]
+  if (length(cand)) return(cand[1L])
+  # common fallbacks
+  for (c in c("contrast","comparison","comp","vs","group","lvl","Comparison")) if (c %in% ch) return(c)
+  return(NULL)
+}
+
+cres  <- infer_contrast_col(res)
+cmod  <- infer_contrast_col(oraM)
+cpath <- infer_contrast_col(oraP)
+```
+
+
+### Using Pathways
+
+```{r}
+use     <- "pathway"              # "module" or "pathway"
+
+stopifnot(!is.null(cres))
+if (use == "module") {
+  ora <- copy(oraM)
+  cora <- cmod
+} else {
+  ora <- copy(oraP)
+  cora <- cpath
+}
+stopifnot(!is.null(cora))
+
+# Coerce p columns & add significance flag
+for (cc in c("p.adjust","pvalue","qvalue")) if (cc %in% names(ora)) ora[, (cc) := as.numeric(get(cc))]
+ora[, signif := if ("p.adjust" %in% names(ora)) p.adjust <= alpha else FALSE]
+
+# ---- PICK RECURRING TERMS (≥2 contrasts) AND SELECT TOP_N ------------------------
+if (!("ID" %in% names(ora))) stop("Enrichment table must contain 'ID'.")
+desc_col <- if ("Description" %in% names(ora)) "Description" else NA_character_
+
+rec <- ora[signif == TRUE, .(n_contrasts_sig = uniqueN(get(cora))), by = .(ID, Description = if (is.na(desc_col)) ID else get(desc_col))]
+# If nothing meets ≥2, keep best overall by combined -log10 p.adjust
+if (nrow(rec) == 0L) {
+  ora[ , mlog10 := -log10(p.adjust + 1e-300)]
+  rec <- ora[order(-mlog10), .(n_contrasts_sig = 1L), by = .(ID, Description = if (is.na(desc_col)) ID else get(desc_col))][1:top_n]
+} else {
+  rec <- rec[order(-n_contrasts_sig)]
+}
+
+# Compute a strength score (sum -log10 q across contrasts) to rank within ties
+if ("p.adjust" %in% names(ora)) {
+  sc <- ora[ID %in% rec$ID & signif == TRUE, .(score = sum(-log10(p.adjust + 1e-300), na.rm=TRUE)), by=.(ID)]
+  rec <- merge(rec, sc, by="ID", all.x=TRUE)
+  rec[is.na(score), score := 0]
+  setorder(rec, -n_contrasts_sig, -score)
+}
+sel <- rec[1:min(top_n, .N)][]
+
+message("Selected terms (", nrow(sel), "):")
+print(sel)
+
+# ---- EXPAND GENE LISTS AND JOIN KO-LEVEL LFCs -----------------------------------
+# geneID is typically a "/"-separated KO list in clusterProfiler
+split_geneIDs <- function(x) {
+  if (is.na(x) || !nzchar(x)) return(character())
+  x <- gsub("[,;]", "/", x)
+  unlist(strsplit(x, "/", fixed=TRUE), use.names = FALSE)
+}
+
+# Build term-contrast-KO table
+termKO <- ora[ ID %in% sel$ID & signif == TRUE ]
+if (!("geneID" %in% names(termKO))) stop("Enrichment table lacks 'geneID' (KO members).")
+termKO <- termKO[ , .(KO = split_geneIDs(geneID)), by = .(ID, Description, contrast = get(cora))]
+termKO <- unique(termKO[ nzchar(KO) ])
+
+# Join to res for log2FC (match by contrast if available)
+if (cres %in% names(res)) {
+  termLFC <- merge(termKO, res[, .(KO, log2FoldChange = as.numeric(log2FoldChange), contrast = get(cres))],
+                   by = c("KO","contrast"), all.x = TRUE, allow.cartesian = TRUE)
+} else {
+  termLFC <- merge(termKO, res[, .(KO, log2FoldChange = as.numeric(log2FoldChange))],
+                   by = "KO", all.x = TRUE, allow.cartesian = TRUE)
+}
+
+# Clean NAs
+termLFC <- termLFC[!is.na(log2FoldChange)]
+
+# Order contrasts consistently if possible
+contrast_levels <- c("Ag1_vs_Ag2","Ag1_vs_Ag3","Ag1_vs_Ag4")
+if (all(contrast_levels %in% unique(termLFC$contrast))) {
+  termLFC[, contrast := factor(contrast, levels = contrast_levels)]
+}
+
+
+# ---- SUMMARY: median LFC + n per term x contrast -------------------------------
+medDT <- termLFC[ , .(median_LFC = median(log2FoldChange), 
+                      mean_LFC = median(log2FoldChange), 
+                      n_KO = .N), by = .(ID, Description, contrast)]
+# Wide for delta/scatter plots
+medW  <- dcast.data.table(medDT, ID + Description ~ contrast, value.var = "median_LFC")
+
+# Wide for delta/scatter plots
+meanW  <- dcast.data.table(medDT, ID + Description ~ contrast, value.var = "mean_LFC")
+
+
+termLFC_p <- termLFC
+```
+
+
+
+#### KO log2FC by contrast boxplot
+```{r, fig.width=22, fig.height=16}
+# ====== PLOTS ====================================================================
+
+# Helper theme & palette
+pal <- scales::hue_pal()(length(unique(termLFC$contrast)))
+
+# (1) Boxplots: KO log2FC distributions per term across contrasts -------------
+plot_box_per_term <- function(id, dt = termLFC) {
+  d <- dt[ID == id]
+  if (nrow(d) == 0L) return(NULL)
+  ttl <- unique(d$Description)
+  if (length(ttl) == 0L) ttl <- id
+  gg <- ggplot(d, aes(x = contrast, y = log2FoldChange, fill = contrast)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.9) +
+    stat_summary(fun = median, geom = "point", size = 1.8, color = "black") +
+    geom_hline(yintercept = 0, linewidth = 0.4) +
+    scale_fill_manual(values = pal) +
+    labs(title = paste0(#"KO log2FC by contrast — ", 
+                        ttl, " (", id, ")"),
+         x = NULL, y = "log2 fold change") +
+    theme_base + theme(legend.position = "none",
+                       plot.title = element_text(face = "bold"))
+  # Add n per group as text
+  dN <- d[ , .N, by = contrast]
+  gg <- gg + geom_text(data = dN, aes(x = contrast, y = max(d$log2FoldChange, na.rm=TRUE), label = paste0("n=",N)),
+                       vjust = -0.3, size = 3)
+  return(gg)
+}
+
+boxplots <- lapply(sel$ID, plot_box_per_term)
+
+# Save each
+for (i in seq_along(boxplots)) if (!is.null(boxplots[[i]])) {
+  
+  #print(boxplots[[i]])
+  
+  ggsave(file.path(outdir, sprintf("Box_%s.png", sel$ID[i])), boxplots[[i]], width = 7.5, height = 5, dpi = 300)
+  
+}
+
+
+cowplot::plot_grid(plotlist = boxplots, ncol = 5 )
+
+```
+
+
+#### KO log2FC by contrast Scatter
+```{r, fig.width=24, fig.height=15}
+ggs <- ggplot(termLFC, 
+           aes(x = Description, y = log2FoldChange, fill = log2FoldChange)) +
+  #geom_boxplot(outlier.shape = NA, alpha = 0.9) +
+  geom_jitter(shape = 21, size = 2.5) +
+  stat_summary(fun = median, geom = "point", size = 1.8, color = "black") +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  #scale_fill_manual(values = pal.man) +
+  scale_fill_gradient2(low = "#3B6FB6", high = "#D24A4A", mid = "#F1F1F1", midpoint = 0) +
+  labs(#title = paste0("KO log2FC by contrast"),
+       x = NULL, y = "log2 fold change") +
+  theme_base + 
+  theme(legend.position = "none",
+        plot.title = element_text(face = "bold"),
+        panel.spacing = unit(0.5, 'mm'),
+        strip.text = element_text(face = "bold")
+        #, axis.text.y = element_blank()
+        ) + 
+  coord_flip() +
+  facet_wrap(~contrast, nrow = 1, scales = 'free')
+  
+
+ggs_p <- ggs
+ggs_p
+
+
+ggsave(file.path(outdir, "Scatter_comb_pathway.png"), width = 24, height = 15, dpi = 300, bg = 'white')
+```
+
+
+#### median KO log2FC
+```{r, fig.width = 12, fig.height = 7 }
+# (2) Heatmap: median KO log2FC (term × contrast) -----------------------------
+hmDT <- medDT[ID %in% sel$ID]
+# Order terms by overall |median|
+ord <- hmDT[ , .(score = max(abs(median_LFC), na.rm=TRUE)), by = .(ID, Description)][order(-score)]
+hmDT[ , Description := factor(Description, levels = unique(ord$Description))]
+
+p_heat <- ggplot(hmDT, aes(x = contrast, y = Description, fill = median_LFC)) +
+  geom_tile() +
+  geom_text(aes(label = sprintf("%.2f", median_LFC)), size = 3) +
+  scale_fill_gradient2(low = "#3B6FB6", high = "#D24A4A", mid = "#F1F1F1", midpoint = 0) +
+  labs(#title = "Median KO log2FC per term × contrast",
+       x = NULL, y = NULL, fill = "Median\nlog2FC") +
+  theme_base + theme(axis.text.x = element_text(angle = 45, hjust = 1),
+                     plot.title = element_text(face = "bold"),
+                     strip.text = element_text(face = "bold"))
+
+p_heat
+
+ggsave(file.path(outdir, "Heatmap_medianLFC_pathway.png"), p_heat, width = 12, height = 7, dpi = 300, bg = 'white')
+```
+
+
+#### mean KO log2FC
+
+```{r, fig.width = 12, fig.height = 7 }
+# (2) Heatmap: median KO log2FC (term × contrast) -----------------------------
+hmDT <- medDT[ID %in% sel$ID]
+# Order terms by overall |median|
+ord <- hmDT[ , .(score = max(abs(median_LFC), na.rm=TRUE)), by = .(ID, Description)][order(-score)]
+hmDT[ , Description := factor(Description, levels = unique(ord$Description))]
+
+p_heat <- ggplot(hmDT, aes(x = contrast, y = Description, fill = mean_LFC)) +
+  geom_tile() +
+  geom_text(aes(label = sprintf("%.2f", mean_LFC)), size = 3) +
+  scale_fill_gradient2(low = "#3B6FB6", high = "#D24A4A", mid = "#F1F1F1", midpoint = 0) +
+  labs(#title = "Mean KO log2FC per term × contrast",
+       x = NULL, y = NULL, fill = "Mean\nlog2FC") +
+  theme_base + theme(axis.text.x = element_text(angle = 45, hjust = 1),
+                     plot.title = element_text(face = "bold"),
+                     strip.text = element_text(face = "bold"))
+
+p_heat_p <- p_heat
+p_heat
+
+ggsave(file.path(outdir, "Heatmap_meanLFC_pathway.png"), p_heat, width = 12, height = 7, dpi = 300, bg = 'white')
+```
+
+
+
+
+```{r, eval=F}
+# (3) Delta barplot: difference between two contrasts (choose any two) --------
+# Choose pairs (defaults: Ag1_vs_Ag4 minus Ag1_vs_Ag2). Change below if needed.
+
+
+c1 <- "Ag2_vs_Ag1"; c0 <- "Ag4_vs_Ag3"
+stopifnot(c1 %in% names(medW), c0 %in% names(medW))
+deltaDT <- medW[ID %in% sel$ID, .(ID, Description, delta = get(c1) - get(c0))]
+deltaDT[is.na(delta), delta := 0]
+setorder(deltaDT, -delta)
+
+p_delta1 <- ggplot(deltaDT, aes(x = reorder(Description, delta), y = delta, fill = delta > 0)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("TRUE"="#297A2A","FALSE"="#9C2A2A")) +
+  labs(title = sprintf("Median KO log2FC difference: %s − %s", c1, c0),
+       x = NULL, y = "Δ median log2FC") +
+  theme_base + theme(legend.position = "none",,
+                     strip.text = element_text(face = "bold"),
+                     plot.title = element_text(face = "bold"))
+
+
+
+c1 <- "Ag2_vs_Ag1"; c0 <- "Ag3_vs_Ag2"
+stopifnot(c1 %in% names(medW), c0 %in% names(medW))
+deltaDT <- medW[ID %in% sel$ID, .(ID, Description, delta = get(c1) - get(c0))]
+deltaDT[is.na(delta), delta := 0]
+setorder(deltaDT, -delta)
+
+p_delta2 <- ggplot(deltaDT, aes(x = reorder(Description, delta), y = delta, fill = delta > 0)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("TRUE"="#297A2A","FALSE"="#9C2A2A")) +
+  labs(title = sprintf("Median KO log2FC difference: %s − %s", c1, c0),
+       x = NULL, y = "Δ median log2FC") +
+  theme_base + theme(legend.position = "none",,
+                     strip.text = element_text(face = "bold"),
+                     plot.title = element_text(face = "bold"))
+
+
+
+
+c1 <- "Ag3_vs_Ag2"; c0 <- "Ag4_vs_Ag3"
+stopifnot(c1 %in% names(medW), c0 %in% names(medW))
+deltaDT <- medW[ID %in% sel$ID, .(ID, Description, delta = get(c1) - get(c0))]
+deltaDT[is.na(delta), delta := 0]
+setorder(deltaDT, -delta)
+
+p_delta3 <- ggplot(deltaDT, aes(x = reorder(Description, delta), y = delta, fill = delta > 0)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("TRUE"="#297A2A","FALSE"="#9C2A2A")) +
+  labs(title = sprintf("Median KO log2FC difference: %s − %s", c1, c0),
+       x = NULL, y = "Δ median log2FC") +
+  theme_base + theme(legend.position = "none",,
+                     strip.text = element_text(face = "bold"),
+                     plot.title = element_text(face = "bold"))
+
+
+
+
+p_delta <- cowplot::plot_grid(p_delta1, p_delta2, p_delta3, nrow = 1)
+
+p_delta
+
+ggsave(file.path(outdir, sprintf("Delta_%s_minus_%s.png", c1, c0)), p_delta1, width = 20, height = 7, dpi = 300)
+```
+
+
+```{r, eval=T}
+# (4) Paired-contrast scatter: median LFC in X vs Y ---------------------------
+# Choose X/Y (defaults: Ag1_vs_Ag2 vs Ag1_vs_Ag4). Change below if needed.
+xC <- "Ag2_vs_Ag1"; yC <- "Ag4_vs_Ag3"
+stopifnot(xC %in% names(medW), yC %in% names(medW))
+scDT <- medW[ID %in% sel$ID, .(ID, Description, x = get(xC), y = get(yC))]
+scDT[ , `:=`(x = as.numeric(x), y = as.numeric(y))]
+p_sc <- ggplot(scDT, aes(x = x, y = y)) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, linewidth = 0.3) +
+  geom_point(size = 2.2, alpha = 0.9) +
+  labs(title = sprintf("Median KO log2FC: %s vs %s", xC, yC),
+       x = paste0("Median log2FC (", xC, ")"),
+       y = paste0("Median log2FC (", yC, ")")) +
+  theme_base + theme(plot.title = element_text(face = "bold"),
+                     strip.text = element_text(face = "bold"))
+
+# Label a few far-from-diagonal terms
+if (have_grepel) {
+  scDT[ , dev := abs(y - x)]
+  labDT <- scDT[order(-dev)][1:min(8, .N)]
+  p_sc <- p_sc + ggrepel::geom_text_repel(
+    data = labDT, aes(label = Description),
+    size = 3.2, max.overlaps = Inf, box.padding = 0.25)
+}
+
+p_sc
+
+ggsave(file.path(outdir, sprintf("Scatter_%s_vs_%s_pathway.png", xC, yC)), p_sc, width = 6.5, height = 5.5, dpi = 300)
+```
+
+
+```{r, eval=F}
+# ---- Return objects in your session (invisibly) ------------------------------
+invisible(list(
+  selected_terms = sel,
+  boxplots = boxplots,
+  heatmap = p_heat,
+  delta = p_delta,
+  scatter = p_sc,
+  medians_wide = medW
+))
+
+```
+
+```{r}
+plot_grid(ggs, p_heat, ncol=1, rel_widths = c(1, 1), labels = c('b', 'c'))
+```
+
+
+### Using Modules
+
+```{r}
+use     <- "module"              # "module" or "pathway"
+
+stopifnot(!is.null(cres))
+if (use == "module") {
+  ora <- copy(oraM)
+  cora <- cmod
+} else {
+  ora <- copy(oraP)
+  cora <- cpath
+}
+stopifnot(!is.null(cora))
+
+# Coerce p columns & add significance flag
+for (cc in c("p.adjust","pvalue","qvalue")) if (cc %in% names(ora)) ora[, (cc) := as.numeric(get(cc))]
+ora[, signif := if ("p.adjust" %in% names(ora)) p.adjust <= alpha else FALSE]
+
+# ---- PICK RECURRING TERMS (≥2 contrasts) AND SELECT TOP_N ------------------------
+if (!("ID" %in% names(ora))) stop("Enrichment table must contain 'ID'.")
+desc_col <- if ("Description" %in% names(ora)) "Description" else NA_character_
+
+rec <- ora[signif == TRUE, .(n_contrasts_sig = uniqueN(get(cora))), by = .(ID, Description = if (is.na(desc_col)) ID else get(desc_col))]
+# If nothing meets ≥2, keep best overall by combined -log10 p.adjust
+if (nrow(rec) == 0L) {
+  ora[ , mlog10 := -log10(p.adjust + 1e-300)]
+  rec <- ora[order(-mlog10), .(n_contrasts_sig = 1L), by = .(ID, Description = if (is.na(desc_col)) ID else get(desc_col))][1:top_n]
+} else {
+  rec <- rec[order(-n_contrasts_sig)]
+}
+
+# Compute a strength score (sum -log10 q across contrasts) to rank within ties
+if ("p.adjust" %in% names(ora)) {
+  sc <- ora[ID %in% rec$ID & signif == TRUE, .(score = sum(-log10(p.adjust + 1e-300), na.rm=TRUE)), by=.(ID)]
+  rec <- merge(rec, sc, by="ID", all.x=TRUE)
+  rec[is.na(score), score := 0]
+  setorder(rec, -n_contrasts_sig, -score)
+}
+sel <- rec[1:min(top_n, .N)][]
+
+message("Selected terms (", nrow(sel), "):")
+print(sel)
+
+# ---- EXPAND GENE LISTS AND JOIN KO-LEVEL LFCs -----------------------------------
+# geneID is typically a "/"-separated KO list in clusterProfiler
+split_geneIDs <- function(x) {
+  if (is.na(x) || !nzchar(x)) return(character())
+  x <- gsub("[,;]", "/", x)
+  unlist(strsplit(x, "/", fixed=TRUE), use.names = FALSE)
+}
+
+# Build term-contrast-KO table
+termKO <- ora[ ID %in% sel$ID & signif == TRUE ]
+if (!("geneID" %in% names(termKO))) stop("Enrichment table lacks 'geneID' (KO members).")
+termKO <- termKO[ , .(KO = split_geneIDs(geneID)), by = .(ID, Description, contrast = get(cora))]
+termKO <- unique(termKO[ nzchar(KO) ])
+
+# Join to res for log2FC (match by contrast if available)
+if (cres %in% names(res)) {
+  termLFC <- merge(termKO, res[, .(KO, log2FoldChange = as.numeric(log2FoldChange), contrast = get(cres))],
+                   by = c("KO","contrast"), all.x = TRUE, allow.cartesian = TRUE)
+} else {
+  termLFC <- merge(termKO, res[, .(KO, log2FoldChange = as.numeric(log2FoldChange))],
+                   by = "KO", all.x = TRUE, allow.cartesian = TRUE)
+}
+
+# Clean NAs
+termLFC <- termLFC[!is.na(log2FoldChange)]
+
+# Order contrasts consistently if possible
+contrast_levels <- c("Ag1_vs_Ag2","Ag1_vs_Ag3","Ag1_vs_Ag4")
+if (all(contrast_levels %in% unique(termLFC$contrast))) {
+  termLFC[, contrast := factor(contrast, levels = contrast_levels)]
+}
+
+
+# ---- SUMMARY: median LFC + n per term x contrast -------------------------------
+medDT <- termLFC[ , .(median_LFC = median(log2FoldChange), 
+                      mean_LFC = median(log2FoldChange), 
+                      n_KO = .N), by = .(ID, Description, contrast)]
+# Wide for delta/scatter plots
+medW  <- dcast.data.table(medDT, ID + Description ~ contrast, value.var = "median_LFC")
+
+# Wide for delta/scatter plots
+meanW  <- dcast.data.table(medDT, ID + Description ~ contrast, value.var = "mean_LFC")
+
+termLFC_m <- termLFC
+```
+
+#### KO log2FC by contrast boxplot
+```{r, fig.width=22, fig.height=16}
+# ====== PLOTS ====================================================================
+
+# Helper theme & palette
+pal <- scales::hue_pal()(length(unique(termLFC$contrast)))
+
+# (1) Boxplots: KO log2FC distributions per term across contrasts -------------
+plot_box_per_term <- function(id, dt = termLFC) {
+  d <- dt[ID == id]
+  if (nrow(d) == 0L) return(NULL)
+  ttl <- unique(d$Description)
+  if (length(ttl) == 0L) ttl <- id
+  gg <- ggplot(d, aes(x = contrast, y = log2FoldChange, fill = contrast)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.9) +
+    stat_summary(fun = median, geom = "point", size = 1.8, color = "black") +
+    geom_hline(yintercept = 0, linewidth = 0.4) +
+    scale_fill_manual(values = pal) +
+    labs(title = paste0(#"KO log2FC by contrast — ", 
+                        ttl, " (", id, ")"),
+         x = NULL, y = "log2 fold change") +
+    theme_base + theme(legend.position = "none",
+                       plot.title = element_text(face = "bold"))
+  # Add n per group as text
+  dN <- d[ , .N, by = contrast]
+  gg <- gg + geom_text(data = dN, aes(x = contrast, y = max(d$log2FoldChange, na.rm=TRUE), label = paste0("n=",N)),
+                       vjust = -0.3, size = 3)
+  return(gg)
+}
+
+boxplots <- lapply(sel$ID, plot_box_per_term)
+
+# Save each
+for (i in seq_along(boxplots)) if (!is.null(boxplots[[i]])) {
+  
+  #print(boxplots[[i]])
+  
+  ggsave(file.path(outdir, sprintf("Box_%s_module.png", sel$ID[i])), boxplots[[i]], width = 7.5, height = 5, dpi = 300)
+  
+}
+
+
+cowplot::plot_grid(plotlist = boxplots, ncol = 5 )
+
+```
+
+
+#### KO log2FC by contrast Scatter
+```{r, fig.width=24, fig.height=15}
+ggs <- ggplot(termLFC, 
+           aes(x = Description, y = log2FoldChange, fill = log2FoldChange)) +
+  #geom_boxplot(outlier.shape = NA, alpha = 0.9) +
+  geom_jitter(shape = 21, size = 2.5) +
+  stat_summary(fun = median, geom = "point", size = 1.8, color = "black") +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  #scale_fill_manual(values = pal.man) +
+  scale_fill_gradient2(low = "#3B6FB6", high = "#D24A4A", mid = "#F1F1F1", midpoint = 0) +
+  labs(#title = paste0("KO log2FC by contrast"),
+       x = NULL, y = "log2 fold change") +
+  theme_base + 
+  theme(legend.position = "none",
+        plot.title = element_text(face = "bold"),
+        panel.spacing = unit(0.5, 'mm'),
+        strip.text = element_text(face = "bold")
+        #, axis.text.y = element_blank()
+        ) + 
+  coord_flip() +
+  facet_wrap(~contrast, nrow = 1, scales = 'free')
+  
+
+ggs_m <- ggs
+ggs_m
+
+
+ggsave(file.path(outdir, "Scatter_comb_module.png"), width = 24, height = 15, dpi = 300, bg = 'white')
+```
+
+
+#### median KO log2FC
+```{r, fig.width = 12, fig.height = 7 }
+# (2) Heatmap: median KO log2FC (term × contrast) -----------------------------
+hmDT <- medDT[ID %in% sel$ID]
+# Order terms by overall |median|
+ord <- hmDT[ , .(score = max(abs(median_LFC), na.rm=TRUE)), by = .(ID, Description)][order(-score)]
+hmDT[ , Description := factor(Description, levels = unique(ord$Description))]
+
+p_heat <- ggplot(hmDT, aes(x = contrast, y = Description, fill = median_LFC)) +
+  geom_tile() +
+  geom_text(aes(label = sprintf("%.2f", median_LFC)), size = 3) +
+  scale_fill_gradient2(low = "#3B6FB6", high = "#D24A4A", mid = "#F1F1F1", midpoint = 0) +
+  labs(#title = "Median KO log2FC per term × contrast",
+       x = NULL, y = NULL, fill = "Median\nlog2FC") +
+  theme_base + theme(axis.text.x = element_text(angle = 45, hjust = 1),
+                     plot.title = element_text(face = "bold"),
+                     strip.text = element_text(face = "bold"))
+
+p_heat
+
+ggsave(file.path(outdir, "Heatmap_medianLFC_module.png"), p_heat, width = 12, height = 7, dpi = 300, bg = 'white')
+```
+
+
+#### mean KO log2FC
+
+```{r, fig.width = 12, fig.height = 7 }
+# (2) Heatmap: median KO log2FC (term × contrast) -----------------------------
+hmDT <- medDT[ID %in% sel$ID]
+# Order terms by overall |median|
+ord <- hmDT[ , .(score = max(abs(median_LFC), na.rm=TRUE)), by = .(ID, Description)][order(-score)]
+hmDT[ , Description := factor(Description, levels = unique(ord$Description))]
+
+p_heat <- ggplot(hmDT, aes(x = contrast, y = Description, fill = mean_LFC)) +
+  geom_tile() +
+  geom_text(aes(label = sprintf("%.2f", mean_LFC)), size = 3) +
+  scale_fill_gradient2(low = "#3B6FB6", high = "#D24A4A", mid = "#F1F1F1", midpoint = 0) +
+  labs(#title = "Mean KO log2FC per term × contrast",
+       x = NULL, y = NULL, fill = "Mean\nlog2FC") +
+  theme_base + theme(axis.text.x = element_text(angle = 45, hjust = 1),
+                     plot.title = element_text(face = "bold"),
+                     strip.text = element_text(face = "bold"))
+
+p_heat_m <- p_heat
+p_heat
+
+ggsave(file.path(outdir, "Heatmap_meanLFC_module.png"), p_heat, width = 12, height = 7, dpi = 300, bg = 'white')
+```
+
+
+
+
+```{r, eval=F}
+# (3) Delta barplot: difference between two contrasts (choose any two) --------
+# Choose pairs (defaults: Ag1_vs_Ag4 minus Ag1_vs_Ag2). Change below if needed.
+
+
+c1 <- "Ag2_vs_Ag1"; c0 <- "Ag4_vs_Ag3"
+stopifnot(c1 %in% names(medW), c0 %in% names(medW))
+deltaDT <- medW[ID %in% sel$ID, .(ID, Description, delta = get(c1) - get(c0))]
+deltaDT[is.na(delta), delta := 0]
+setorder(deltaDT, -delta)
+
+p_delta1 <- ggplot(deltaDT, aes(x = reorder(Description, delta), y = delta, fill = delta > 0)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("TRUE"="#297A2A","FALSE"="#9C2A2A")) +
+  labs(title = sprintf("Median KO log2FC difference: %s − %s", c1, c0),
+       x = NULL, y = "Δ median log2FC") +
+  theme_base + theme(legend.position = "none",,
+                     strip.text = element_text(face = "bold"),
+                     plot.title = element_text(face = "bold"))
+
+
+p_delta2 <- NULL
+try({
+  c1 <- "Ag2_vs_Ag1"; c0 <- "Ag3_vs_Ag2"
+  stopifnot(c1 %in% names(medW), c0 %in% names(medW))
+  deltaDT <- medW[ID %in% sel$ID, .(ID, Description, delta = get(c1) - get(c0))]
+  deltaDT[is.na(delta), delta := 0]
+  setorder(deltaDT, -delta)
+  
+  p_delta2 <- ggplot(deltaDT, aes(x = reorder(Description, delta), y = delta, fill = delta > 0)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("TRUE"="#297A2A","FALSE"="#9C2A2A")) +
+  labs(title = sprintf("Median KO log2FC difference: %s − %s", c1, c0),
+       x = NULL, y = "Δ median log2FC") +
+  theme_base + theme(legend.position = "none",,
+                     strip.text = element_text(face = "bold"),
+                     plot.title = element_text(face = "bold"))
+})
+
+
+
+c1 <- "Ag3_vs_Ag2"; c0 <- "Ag4_vs_Ag3"
+stopifnot(c1 %in% names(medW), c0 %in% names(medW))
+deltaDT <- medW[ID %in% sel$ID, .(ID, Description, delta = get(c1) - get(c0))]
+deltaDT[is.na(delta), delta := 0]
+setorder(deltaDT, -delta)
+
+p_delta3 <- ggplot(deltaDT, aes(x = reorder(Description, delta), y = delta, fill = delta > 0)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("TRUE"="#297A2A","FALSE"="#9C2A2A")) +
+  labs(title = sprintf("Median KO log2FC difference: %s − %s", c1, c0),
+       x = NULL, y = "Δ median log2FC") +
+  theme_base + theme(legend.position = "none",,
+                     strip.text = element_text(face = "bold"),
+                     plot.title = element_text(face = "bold"))
+
+
+
+
+p_delta <- cowplot::plot_grid(p_delta1, p_delta2, p_delta3, nrow = 1)
+
+p_delta
+
+ggsave(file.path(outdir, sprintf("Delta_%s_minus_%s_module.png", c1, c0)), p_delta1, width = 20, height = 7, dpi = 300)
+```
+
+
+```{r, eval=T}
+# (4) Paired-contrast scatter: median LFC in X vs Y ---------------------------
+# Choose X/Y (defaults: Ag1_vs_Ag2 vs Ag1_vs_Ag4). Change below if needed.
+xC <- "Ag2_vs_Ag1"; yC <- "Ag4_vs_Ag3"
+stopifnot(xC %in% names(medW), yC %in% names(medW))
+scDT <- medW[ID %in% sel$ID, .(ID, Description, x = get(xC), y = get(yC))]
+scDT[ , `:=`(x = as.numeric(x), y = as.numeric(y))]
+p_sc <- ggplot(scDT, aes(x = x, y = y)) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, linewidth = 0.3) +
+  geom_point(size = 2.2, alpha = 0.9) +
+  labs(title = sprintf("Median KO log2FC: %s vs %s", xC, yC),
+       x = paste0("Median log2FC (", xC, ")"),
+       y = paste0("Median log2FC (", yC, ")")) +
+  theme_base + theme(plot.title = element_text(face = "bold"),
+                     strip.text = element_text(face = "bold"))
+
+# Label a few far-from-diagonal terms
+if (have_grepel) {
+  scDT[ , dev := abs(y - x)]
+  labDT <- scDT[order(-dev)][1:min(8, .N)]
+  p_sc <- p_sc + ggrepel::geom_text_repel(
+    data = labDT, aes(label = Description),
+    size = 3.2, max.overlaps = Inf, box.padding = 0.25)
+}
+
+p_sc
+
+ggsave(file.path(outdir, sprintf("Scatter_%s_vs_%s_module.png", xC, yC)), p_sc, width = 6.5, height = 5.5, dpi = 300)
+```
+
+
+```{r, eval=F}
+# ---- Return objects in your session (invisibly) ------------------------------
+invisible(list(
+  selected_terms = sel,
+  boxplots = boxplots,
+  heatmap = p_heat,
+  delta = p_delta,
+  scatter = p_sc,
+  medians_wide = medW
+))
+
+```
+
+```{r}
+plot_grid(ggs, p_heat, ncol=1, rel_widths = c(1, 1), labels = c('b', 'c'))
+```
+
+
+
+
+
+
+
+# Final Plot
+
+## Modules
+```{r, fig.width=32, fig.height=20}
+library(cowplot)
+
+ggf_m <- cowplot::plot_grid(ggc_m, 
+          #plot_grid(ggc, ggd,    ncol=2, rel_widths = c(2, 1)), 
+         
+          plot_grid(ggs_m, p_heat_m, ncol=2, rel_widths = c(2, 1), labels = c('B', 'C')), 
+          
+          nrow = 2, rel_heights = c(1.5, 1), labels = c('A', ''))
+
+
+ggsave(paste0(res.dir, '/', 'Fig6_module.png'), ggf_m, height = 20, width = 32, bg = 'white')
+
+saveRDS(ggf_m, paste0(res.dir, '/', 'Fig6_module.rds'), compress = 'xz')
+
+ggf_m
+
+```
+
+
+
+# Final Plot
+
+## Pathway
+```{r, fig.width=32, fig.height=20}
+library(cowplot)
+
+ggf_p <- cowplot::plot_grid(ggc_p, 
+          #plot_grid(ggc, ggd,    ncol=2, rel_widths = c(2, 1)), 
+         
+          plot_grid(ggs_p, p_heat_p, ncol=2, rel_widths = c(2, 1), labels = c('B', 'C')), 
+          
+          nrow = 2, rel_heights = c(1.5, 1), labels = c('A', ''))
+
+
+ggsave(paste0(res.dir, '/', 'Fig6_pathway.png'), ggf_p, height = 20, width = 32, bg = 'white')
+
+saveRDS(ggf_p, paste0(res.dir, '/', 'Fig6_pathway.rds'), compress = 'xz')
+
+ggf_p
+
+```
+
+
+
+
+# END ANALYSIS
+
+# SAVE OUTPUTS
+```{r}
+fig.dir <- res.dir
+
+## Export data
+
+obj_list <- list(
+  
+    termLFC_m        = paste0(fig.dir, '/ORA_outputs', '/termLFC_module.tsv')
+   ,termLFC_p        = paste0(fig.dir, '/ORA_outputs', '/termLFC_pathway.tsv')
+  
+)
+
+
+
+if (writetables) {
+  walk(names(obj_list), function(obj_name) {
+    if (exists(obj_name)) {
+      message("Saving object: ", obj_name)
+      if (grepl('rds', obj_name)) {
+       saveRDS(get(obj_name), obj_list[[obj_name]])
+     } else { try(
+        fwrite(get(obj_name), file = obj_list[[obj_name]], sep = '\t'),
+        silent = TRUE
+      )
+    }
+    } else {
+      message("Skipping missing object: ", obj_name)
+    }
+  })
+}
+
+```
+
+
+```{r}
+save.image(paste0(res.dir, '/', res.dir, '_ORA.RData'), compress = 'xz')
+
+#load(paste0(res.dir, '/', res.dir, '_ORA.RData'))
+
+```
+
+
+
+```{r bib, include=FALSE}
+# KEEP THIS AT THE END OF THE DOCUMENT TO GENERATE A LOCAL bib FILE FOR PKGS USED
+knitr::write_bib(sub("^package:", "", grep("package", search(), value=TRUE)), file='skeleton.bib')
+```
+

@@ -1,0 +1,4 @@
+﻿"path"	"reason"	"source"
+"DMD_megahit_SQM_R1.2_KEGG/Fig6_pathway.rds"	"104 MB; exceeds normal GitHub 100 MB file limit; use Git LFS or external deposit"	"D:\data\Gemini\DMD\DMD_megahit_SQM_R1.2_KEGG\Fig6_pathway.rds"
+"DMD_megahit_SQM_R1.2_KEGG/Fig6.rds"	"104 MB; exceeds normal GitHub 100 MB file limit; use Git LFS or external deposit"	"D:\data\Gemini\DMD\DMD_megahit_SQM_R1.2_KEGG\Fig6.rds"
+"raw sequencing and database folders"	"too large and not appropriate for lightweight article companion repository"	"D:\data\Gemini\DMD\fastp*, ONT*, NanoClust*, databases, raw pipeline outputs"

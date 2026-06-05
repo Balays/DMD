@@ -1,0 +1,9 @@
+bamfile	project	sample	db	Vregion	platform	workflow	mapq.filt	method	sequencing_date	host	DNA_isolation_method	sample_name	sample_nr
+DMD_Boszi_MN_bc08_pass.bam	DMD	WGS_ONT_minitax_all_NCBI_genomes_BestAln_Boszi_MN	all_NCBI_genomes	WGS	ONT	minitax	NA	BestAln	NA	Boszi	MN	Boszi_MN	NA
+DMD_Boszi_Zymo_HMW_bc04_pass.bam	DMD	WGS_ONT_minitax_all_NCBI_genomes_BestAln_Boszi_Zymo_HMW	all_NCBI_genomes	WGS	ONT	minitax	NA	BestAln	NA	Boszi	Zymo_HMW	Boszi_Zymo_HMW	NA
+DMD_Brios_MN_bc07_pass.bam	DMD	WGS_ONT_minitax_all_NCBI_genomes_BestAln_Brios_MN	all_NCBI_genomes	WGS	ONT	minitax	NA	BestAln	NA	Brios	MN	Brios_MN	NA
+DMD_Brios_Zymo_HMW_bc03_pass.bam	DMD	WGS_ONT_minitax_all_NCBI_genomes_BestAln_Brios_Zymo_HMW	all_NCBI_genomes	WGS	ONT	minitax	NA	BestAln	NA	Brios	Zymo_HMW	Brios_Zymo_HMW	NA
+DMD_Loki_MN_bc05_pass.bam	DMD	WGS_ONT_minitax_all_NCBI_genomes_BestAln_Loki_MN	all_NCBI_genomes	WGS	ONT	minitax	NA	BestAln	NA	Loki	MN	Loki_MN	NA
+DMD_Loki_Zymo_HMW_bc01_pass.bam	DMD	WGS_ONT_minitax_all_NCBI_genomes_BestAln_Loki_Zymo_HMW	all_NCBI_genomes	WGS	ONT	minitax	NA	BestAln	NA	Loki	Zymo_HMW	Loki_Zymo_HMW	NA
+DMD_Sugo_MN_bc06_pass.bam	DMD	WGS_ONT_minitax_all_NCBI_genomes_BestAln_Sugo_MN	all_NCBI_genomes	WGS	ONT	minitax	NA	BestAln	NA	Sugo	MN	Sugo_MN	NA
+DMD_Sugo_Zymo_HMW_bc02_pass.bam	DMD	WGS_ONT_minitax_all_NCBI_genomes_BestAln_Sugo_Zymo_HMW	all_NCBI_genomes	WGS	ONT	minitax	NA	BestAln	NA	Sugo	Zymo_HMW	Sugo_Zymo_HMW	NA

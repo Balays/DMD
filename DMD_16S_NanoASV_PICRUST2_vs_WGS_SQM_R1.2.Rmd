@@ -1,0 +1,1324 @@
+---
+title: "Statistical Comparison of KEGG-based Functions from PICRUST2 on 16S ONT Dataset Against SqueezeMeta on Illumina WGS Dataset"
+author: Balázs Kakuk
+output:
+   html_document:
+      toc: TRUE
+      toc_depth: 3
+      toc_float:
+        collapsed: false
+      number_sections: TRUE
+      df_print: kable
+      code_folding: hide
+      theme: cosmo
+      
+---
+
+```{css, echo=FALSE}
+    body .main-container {
+      max-width: 90% !important;
+      width: 90% !important;
+    }
+    body {
+      max-width: 90% !important;
+      margin-left: auto;
+      margin-right: auto;
+    }
+```
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = F, fig.align = 'center', fig.height = 10, fig.width = 15, warning = T, message = T, error = F)
+
+##
+##### Import libraries and functions
+library(tidyverse)
+library(ggpubr)
+library(factoextra)
+library(FactoMineR)
+library(ggrepel)
+library(phyloseq, quietly = T)
+library(DESeq2)
+library(data.table)
+library(ggsci)
+library(hrbrthemes)
+library(ggh4x)
+library(RColorBrewer)
+library(stringr); library(stringi)
+library(purrr)
+library(reshape2)
+library(ComplexHeatmap)
+library(circlize)
+library(vegan)
+library(pairwiseAdonis)
+library("ape")
+library("ggtree")
+library(UpSetR)
+library(genefilter)
+library(viridis)
+library(networkD3)
+library(Maaslin2)
+
+load_prev <- F
+
+if ( load_prev ) {
+  
+  res.dir      <- 'DMD_16S_NanoASV_PICRUST2_NonChim_minAln0.8_maxNSTI0.2_vs_WGS_SQM_R1.2'
+  load(paste0(res.dir,'.RData'))
+  
+}
+
+### Own functions
+misc.dir    <- 'C:/GitHub/Rlyeh/R'
+minitax.dir <- 'C:/GitHub/minitax/R'
+
+if (.Platform$OS.type!="windows") {
+
+  misc.dir  <- paste0('/mnt/', gsub(':', '/', tolower(gsub('/.*', '', misc.dir))),
+                      stri_replace_first_regex(misc.dir, '.*:\\/', '')
+  )
+
+  minitax.dir  <- paste0('/mnt/', gsub(':', '/', tolower(gsub('/.*', '', minitax.dir))),
+                         stri_replace_first_regex(minitax.dir, '.*:\\/', '')
+  )
+
+}
+
+for(f in list.files(misc.dir,    '*.R', full.names = T)) { try({source(f)}) }
+for(f in list.files(minitax.dir, '*.R', full.names = T)) { try({source(f)}) }
+
+bam.flags           <- fread(paste0(misc.dir, '/bam.flags.tsv'))
+gff_compare_classes <- fread(paste0(misc.dir, '/gff_compare.txt'))
+nproc <- 48
+
+#### ####
+
+
+#### Fonts
+library(extrafont)
+font_import('Fonts', T, F)         # May take a while
+loadfonts(device="win")
+
+
+##
+##### Metadata ####
+metadata     <- read.delim('metadata_DMD_202406.txt', sep = '\t')
+
+#metadata$sample_name <- metadata$sample_ID
+
+#metadata[, sample_ID := paste(sample_name, workflow, DB, sep = '_')]
+
+## filter for WGS ---- FOR NOW !!!
+
+## Age Groups
+metadata <- metadata %>%
+  mutate(age_groups_all_foodtype = case_when(
+    age.in.weeks >= 0   & age.in.weeks < 3.5 ~ "All_Ag1_breastmilk",
+    age.in.weeks >= 3.5 & age.in.weeks < 6 ~ "All_Ag2_breastmilk/complementary",
+    age.in.weeks >= 6   & age.in.weeks < 8 ~ "All_Ag3_transition_to_solid",
+    age.in.weeks >= 8   & age.in.weeks < 26 ~ "All_Ag4_solid_diet_halfyear",
+	  age.in.weeks >= 26  & age.in.weeks < 52 ~ "All_Ag5_solid_diet_oneyear",
+	  age.in.weeks >= 52  & age.in.weeks < 471 ~ "All_Ag6_solid_diet_after_oneyear",
+    TRUE ~ NA_character_  # Alapértelmezett érték, ha egyik feltétel sem teljesül
+  ))
+
+
+metadata$food_type   <- ifelse(str_detect(metadata$host.diet, 
+                  "Brit Care Grain Free Puppy Salmon & Potato \\+ breastmilk|Josera Family Plus \\+ breastmilk"), 
+                             "BreastMilk + CF", 
+                             ifelse(str_detect(metadata$host.diet, "breastmilk \\+ minced chicken breast"), 
+                                    "BreastMilk + BARF", 
+                                    ifelse(str_detect(metadata$host.diet, "BARF"), 
+                                           "BARF", 
+                                           ifelse(str_detect(metadata$host.diet, "breastmilk"), 
+                                                  "BreastMilk", 
+                                                  "CF"))))
+metadata$host.diet <- gsub("Euphausia Superba", "ES", metadata$host.diet)
+metadata$host.diet <- gsub("Rosa Canina", "RC", metadata$host.diet)
+metadata$host.diet <- gsub("Spirulina Platensis", "SP", metadata$host.diet)
+
+
+# add group var V1
+setDT(metadata)
+metadata[,age.in.months := round(age.in.days / 30, 0)]
+metadata[,group         := .GRP, by=.(Litter, host.diet, dog_alias)]
+metadata[,group         := seq_along(age.in.months), by=.(Litter, host_diet_alias, dog_alias, group)]
+
+# add group var V2
+metadata[,group := .GRP, by=.(Litter, age_groups_all_foodtype, dog_alias)]
+
+#
+metadata[,.N, group]
+
+# Add row and column var for plot
+metadata[, row.var := "1"]
+metadata[, col.var := "1"]
+
+metadata[, sample := sample_ID]
+
+setDF(metadata)
+
+
+metadata <- metadata[, -4]
+
+
+#metafilt <- metadata[metadata$library.screening.strategy != 'AMPLICON',]
+
+metafilt <- metadata
+
+metafilt[metafilt$library.screening.strategy == 'AMPLICON', 'sample_ID'] <- 
+  paste0(metafilt[metafilt$library.screening.strategy == 'AMPLICON', 'sample_ID'], '_ONT_16S')
+
+
+metafilt[metafilt$library.screening.strategy != 'AMPLICON', 'sample_ID'] <- 
+  paste0(metafilt[metafilt$library.screening.strategy != 'AMPLICON', 'sample_ID'], '_WGS')
+
+
+
+rownames(metafilt) <- metafilt$sample_ID
+
+
+metafilt$sample_ID <- metafilt$sample
+
+metafilt$sample <- rownames(metafilt)
+
+
+# Export metadata
+fwrite(metafilt, 'metadata_DMD_202503.KB.tsv', sep = '\t')
+
+
+### General settings
+
+filt.version <- ''
+filtering    <- ''
+writetables  <- T
+save.Figs    <- T
+res.dir      <- 'DMD_16S_NanoASV_PICRUST2_NonChim_minAln0.8_maxNSTI0.2_vs_WGS_SQM_R1.2'; dir.create(res.dir)
+#platforms <- c('illumina', 'PacBIO')
+
+## color palette
+alpha   <- 0.9
+pal.man <- c(brewer.pal(7, 'Set1'), brewer.pal(8, 'Accent')[c(1,2,6)], brewer.pal(8, 'Set2')[c(1,3,5,6,7)], brewer.pal(8, 'Dark2') )
+pal.man <- c(colorvec[c(8,32,12:14,17,24,1:2,4,7,5,6,3,10,11,27:28,9,29)], 'grey', 'black')
+pal.man <- alpha(c(pal.man, pal.man), alpha)
+
+## taxonomic ranks
+ranks <- c("superkingdom", "phylum", "class", "order", "family", "genus", "species")
+
+### minitax settings
+## Databse
+db <- 'all_NCBI_genomes'
+db.dir <- 'C:/data/databases/all_NCBI_genomes'
+## Genome Size normalization?
+NormToGenomeSize <- F
+NormFunction     <- 'mean'
+## MAPQ filtering ?
+mapq.filt <- NA #  1:59 # 
+## Filtering samples
+filter.samples.pattern <- 'LCA|Undetermined|SpeciesEstimate'  ### filter out LCA method
+
+
+## Exclude unclassified reads?
+exclude.unclass <- T
+
+### Omit very low readcount taxa
+abund.threshold <- 10 ## sum across all samples
+## Omit very low read count samples
+min.read.count  <- 1000
+
+## Omit very low abundance taxa 
+# filter out species in each sample with lower than 1 read per 10,000 reads
+min_species_ratio_filter <- 0.00001
+
+
+### Gold Standard Settings
+cami.lineage <- 'db'
+add.GS.taxa <- F ## add all GS taxa to the barplots and the correlation plots?
+zymo.GS <- read_delim('standards/zymo_6331_composition.txt')
+GS_name <- 'GS_reference'
+GS_nr   <- 1
+just_GS <- T
+vars <- 'platform' #('project') # c('DNA_isolation_method', 'db', 'workflow', 'method', 
+glom_spec <- T
+consider.euk <- T
+count_multiplier <- 100000
+count_colname    <- 'Genome Copy'
+
+
+## Top/core taxon selection method
+top <- 25
+top.taxa.method  = 'individual'
+top.taxa.overlap = 'mean'
+
+
+## Fix taxa
+crop_taxa <- NULL # 'Veillonella rogosae|Prevotella corporis'
+
+genera_to_glom <- NULL # data.frame(
+#  glom= c('Veillonella', 'Faecalibacterium', 'Prevotella'),
+#  to  = c('Veillonella rogosae','Faecalibacterium prausnitzii', 'Prevotella corporis')) ## NULL
+
+species_to_glom <- NULL # data.frame(
+#  glom= c('Bacteroides fragilis', 'Bacteroides fragilis CAG:47', 'Bacteroides fragilis_A', "Secundilactobacillus pentosiphilus", "Clostridium hathewayi CAG:224"),
+#  to  = c(rep('Bacteroides fragilis', 3), 'Lactobacillus pentosiphilus', 'Hungatella hathewayi' )) ## NULL
+
+
+
+## PICRUST2 Run
+
+picrust2_dir <- 'picrust2_out_nanoASV'
+
+
+```
+
+
+
+# Notes
+
+- Many samples of several different dogs were taken
+- The Dogs are from 3 different Litters
+- Complete 16S libraries were generated and sequenced with ONT
+
+
+
+
+
+# Import Data - PhyloSeq Objects
+
+## ONT16S-PICRUST2
+```{r}
+ps.16s.kegg <- readRDS(paste0(picrust2_dir, '/', 'NanoASV', '_KEGG_PS.rds'))
+  
+# ps.16s.kegg <- prune_samples(grep('KEGG', sample_names(ps.16s.kegg), value = T), ps.16s.kegg)
+
+sample_names(ps.16s.kegg) <- gsub('_KEGG', '_16S', sample_names(ps.16s.kegg))
+```
+
+
+## WGS-SQM
+
+```{r}
+
+### Merged SQM Run
+#PS_outfile = 'DMD_megahit_SQM_KEGG/DMD_megahit_SQM_KEGG_whole genom_PS.rds'
+  
+### R1-2 SQM Run
+PS_outfile = 'DMD_megahit_SQM_R1.2_KEGG/DMD_megahit_SQM_R1.2_KEGG_PS.rds'
+
+ps.wgs.kegg <- readRDS( PS_outfile)
+
+
+```
+
+
+
+## Exclude Unclassified from WGS
+*not strictly necessary, as during correlation calculations, we keep only the shared KOs.*
+```{r}
+
+ps.16s.kegg <- prune_taxa(grep('K[0-9]*', taxa_names(ps.16s.kegg), value = T, invert = F), ps.16s.kegg)
+
+ps.wgs.kegg <- prune_taxa(grep('K[0-9]*', taxa_names(ps.wgs.kegg), value = T, invert = F), ps.wgs.kegg)
+
+
+```
+
+
+
+```{r}
+metadata.16S <- data.frame(sample_data(ps.16s.kegg))
+otutab.16S   <- data.frame(otu_table(ps.16s.kegg))
+taxtab.16S   <- data.frame(tax_table(ps.16s.kegg))
+
+
+metadata.WGS <- data.frame(sample_data(ps.wgs.kegg))
+otutab.WGS   <- data.frame(otu_table(ps.wgs.kegg))
+taxtab.WGS   <- data.frame(tax_table(ps.wgs.kegg))
+```
+
+
+
+## Merge age_groups_all_foodtype into 3 groups
+
+### PICRUST output
+```{r}
+
+metadata.16S[metadata.16S$age_groups_all_foodtype %in% c('All_Ag4_solid_diet_halfyear',
+                                               'All_Ag5_solid_diet_oneyear',
+                                               'All_Ag6_solid_diet_after_oneyear'),
+        "age_groups_all_foodtype" ] <- 'All_Ag4_solid_diet'
+
+
+ps.16s.kegg@sam_data <- sample_data(metadata.16S)
+```
+
+
+### SQM output
+*already done*
+```{r, eval=F}
+
+metadata.WGS[metadata.WGS$age_groups_all_foodtype %in% c('All_Ag4_solid_diet_halfyear',
+                                               'All_Ag5_solid_diet_oneyear',
+                                               'All_Ag6_solid_diet_after_oneyear'),
+        "age_groups_all_foodtype" ] <- 'All_Ag4_solid_diet'
+
+
+ps.wgs.kegg@sam_data <- sample_data(metadata.WGS)
+```
+
+
+### metadata
+```{r}
+
+metafilt <- metadata.WGS
+```
+
+
+
+## Merge PS Objects
+```{r}
+ps.all <- merge_phyloseq(ps.16s.kegg, ps.wgs.kegg)
+
+
+metadata <- data.frame(sample_data(ps.all))
+otutab   <- data.frame(otu_table(ps.all))
+taxtab   <- data.frame(tax_table(ps.all))
+```
+
+## Export data
+```{r}
+saveRDS(ps.all,  paste0(res.dir, '/', res.dir, '_PS.rds'))
+
+fwrite(metadata, paste0(res.dir,  '/', res.dir, '_metadata.tsv'), sep = '\t', row.names = T)
+fwrite(otutab,   paste0(res.dir,  '/', res.dir, '_otutab.tsv'),   sep = '\t', row.names = T)
+fwrite(taxtab,   paste0(res.dir,  '/', res.dir, '_taxtab.tsv'),   sep = '\t', row.names = T)
+
+
+
+```
+
+
+# START WF
+
+## Import / Format
+
+```{r, eval=F}
+library(data.table)
+
+## --- load tables ----
+wgs <- fread("wgs_KO.tsv")          # first column KO id named 'function' or 'KO'
+p2  <- fread("picrust2_KO.tsv")
+md  <- fread("metadata.tsv")        # columns: sample, diet, age_group, ...
+
+# standardize key column names
+setnames(wgs, 1, "KO"); setnames(p2, 1, "KO")
+```
+
+
+```{r}
+wgs <- data.table(otutab.WGS, keep.rownames = 'KO')
+colnames(wgs) <- gsub('_WGS', '', colnames(wgs))
+
+p2 <- data.table(otutab.16S, keep.rownames = 'KO')
+colnames(p2) <- gsub('_16S', '', colnames(p2))
+
+md <- data.table(metafilt)
+md <- unique(md[,.(sample = sample_ID, Litter, sample_name, dog_alias, host_diet_alias, age.in.weeks, age_groups_all_foodtype)])
+
+```
+
+```{r}
+# keep only shared samples in same order
+samps <- intersect(colnames(wgs)[-1], colnames(p2)[-1])
+wgs   <- wgs[, c("KO", samps), with=FALSE]
+p2    <- p2 [, c("KO", samps), with=FALSE]
+md    <- md[sample %in% samps]
+
+dt <- wgs
+
+# convert to relative abundances (column-wise)
+rel <- function(dt) {
+  m <- as.matrix(dt[ , -1, with=FALSE])
+  m <- sweep(m, 2, pmax(colSums(m), 1e-12), "/")
+  cbind(KO = dt$KO, as.data.table(m))
+}
+
+wgsR <- rel(wgs); wgs_rel <- wgsR
+
+p2R  <- rel(p2); p2_rel <- p2R
+
+```
+
+
+
+# Statistical Comparison of KEGG-based Functions from PICRUST on 16S ONT Dataset Against SqueezeMeta on Illumina WGS Dataset
+
+
+```{r}
+
+source('correl_calculations.R')
+
+var <- "age_groups_all_foodtype"
+ref <- "All_Ag1_breastmilk"
+lvls <- setdiff(sort(unique(md[[var]])), ref) 
+
+```
+
+
+
+## Naive Correlations between the KOs
+```{r}
+
+naive_correls <- naive_cor_per_sample(wgs_rel, p2_rel)
+
+naive_correls <- merge(naive_correls, md, by = 'sample')
+
+naive_correls <- melt.data.table(naive_correls[,.(sample, age_groups_all_foodtype, pearson, spearman)], 
+                                 id.vars = c('sample', 'age_groups_all_foodtype'), 
+                                 value.name = 'value', variable.name = 'type')
+
+naive_correls_sum <- naive_correls[,.(mean = mean(value), sd = sd(value)), by = .(age_groups_all_foodtype, type)]
+
+
+```
+
+```{r}
+
+ggplot(naive_correls, aes(type, value)) + 
+  geom_boxplot(aes(fill = type), position = 'dodge', alpha = 0.6) +
+  geom_jitter(aes(fill = type), shape =21, width = 0.2) +
+  facet_nested_wrap(~age_groups_all_foodtype, nrow = 1) +
+  scale_fill_aaas() +
+  theme_ipsum()
+
+
+```
+
+
+```{r}
+
+ggplot(naive_correls_sum, aes(type, mean)) + 
+  geom_col(aes(fill = type), position = 'dodge', color = 'black') +
+  geom_errorbar(aes(ymin = mean-sd, ymax = mean + sd, group = type), position = 'dodge', width = 0.2) +
+  scale_fill_aaas() +
+  theme_ipsum() +
+  facet_nested(cols=vars(age_groups_all_foodtype), scales = 'free_x')
+
+
+```
+
+
+
+## Scatter 
+```{r}
+#  ----
+merge_res <- function(wgs_rel, p2_rel, value.name = 'abundance', variable.name = 'sample') {
+  stopifnot(colnames(wgs_rel)[1] == "KO", colnames(p2_rel)[1] == "KO")
+  samps <- intersect(colnames(wgs_rel)[-1], colnames(p2_rel)[-1])
+  X <- merge(wgs_rel[, c("KO", samps), with=FALSE],
+             p2_rel [, c("KO", samps), with=FALSE],
+             by="KO", suffixes=c("_WGS","_P2"))
+  melt.data.table(X, value.name = value.name, id.vars = 1, variable.name = variable.name)
+}
+
+
+merged_rels   <- merge_res(wgs_rel, p2_rel)
+
+merged_rels[ , method := fifelse(grepl('WGS', sample), 'WGS', 'P2')]
+merged_rels[ , sample := gsub('_WGS', '', sample)]
+merged_rels[ , sample := gsub('_P2',  '', sample)]
+
+merged_rels   <- merge(merged_rels, md, by = 'sample')
+
+merged_rels   <- dcast.data.table(merged_rels, ... ~ method, value.var = 'abundance', fill = 0)
+
+### 
+merged_raws   <- merge_res(wgs, p2, value.name = 'count')
+
+merged_raws[ , method := fifelse(grepl('WGS', sample), 'WGS', 'P2')]
+merged_raws[ , sample := gsub('_WGS', '', sample)]
+merged_raws[ , sample := gsub('_P2',  '', sample)]
+
+merged_raws   <- merge(merged_raws, md, by = 'sample')
+
+merged_raws   <- dcast.data.table(merged_raws, ... ~ method, value.var = 'count', fill = 0)
+```
+
+
+
+### All KOs
+```{r, fig.width=13, fig.height=13}
+
+ggplot(merged_rels, 
+       aes(x = WGS, P2)) +
+  geom_point(aes(color = dog_alias), size = 0.1) +
+  theme_ipsum() +
+  # scale_x_continuous(limits = c(0,1)) +
+  # scale_y_continuous(limits = c(0,1)) +
+  facet_wrap(~age_groups_all_foodtype
+            # , scales = 'fixed'
+             )
+
+
+
+```
+
+### Found KOs
+```{r, fig.width=13, fig.height=13}
+
+ggplot(merged_rels[P2 > 0 & WGS > 0, ], 
+       aes(x = WGS, P2)) +
+  geom_point(aes(color = dog_alias), size = 0.1) +
+  geom_abline(slope=1) +
+  geom_label(data=naive_correls_sum[type == 'pearson',  ], aes(x = 0.025, y = 0.011, label = paste0("Pearson's rho = ", round(mean, 3)))) +
+  geom_label(data=naive_correls_sum[type == 'spearman', ], aes(x = 0.025, y = 0.01, label = paste0("Spearman's R = ", round(mean, 3) )))  +
+  theme_ipsum() +
+  scale_x_continuous(limits = c(0, 0.01)) +
+  scale_y_continuous(limits = c(0, 0.01)) +
+  facet_wrap(~age_groups_all_foodtype
+            # , scales = 'fixed'
+             )
+
+
+
+```
+
+
+
+## Correlations Part II
+
+```{r}
+
+source('correl_calculations.p2.R')
+
+```
+
+
+
+### CLR/Aitchison per-sample correlations
+“Are the per-sample functional compositions similar between methods, in a compositionality-aware way?”
+It is a composition-aware alternative to naive correlation and is often more defensible.
+
+```{r}
+
+ggplot(clr_cor_dt, aes(type, cor)) + 
+  geom_boxplot(aes(fill = type), position = 'dodge', alpha = 0.6) +
+  geom_jitter(aes(fill = type), shape =21, width = 0.2) +
+  facet_nested_wrap(~age_groups_all_foodtype, nrow = 1) +
+  scale_fill_bmj() +
+  theme_ipsum()
+
+
+```
+
+
+```{r}
+
+ggplot(clr_cor_sum, aes(type, mean)) + 
+  geom_col(aes(fill = type), position = 'dodge', color = 'black') +
+  geom_errorbar(aes(ymin = mean-sd, ymax = mean + sd, group = type), position = 'dodge', width = 0.2) +
+  scale_fill_bmj() +
+  theme_ipsum() +
+  facet_nested(cols=vars(age_groups_all_foodtype), scales = 'free_x')
+
+
+```
+
+
+### Global distance concordance
+Do the two methods preserve sample-to-sample relationships?”
+
+```{r}
+# (2) 
+dist_concordance <- rbind(
+  melt( data.table( data.frame( dist_concordance[[1]], method = names(dist_concordance)[1] ))),
+  melt( data.table( data.frame( dist_concordance[[2]], method = names(dist_concordance)[2] )))
+)
+```
+
+
+```{r}
+ggplot(dist_concordance, aes(method, value)) + 
+  geom_col(aes(fill = method), position = 'dodge', color = 'black') +
+  #geom_errorbar(aes(ymin = mean-sd, ymax = mean + sd, group = type), position = 'dodge', width = 0.2) +
+  scale_fill_atlassian() +
+  theme_ipsum() +
+  facet_wrap(~variable, nrow=1, scales = 'free')
+
+```
+
+
+### KO-wise across-sample correlation distribution
+“Which specific functions are reliably inferred across the cohort?”
+
+```{r}
+
+ggplot(ko_cor_dt, aes(type, cor)) + 
+  geom_boxplot(aes(fill = type), position = 'dodge', alpha = 0.6) +
+  geom_jitter(aes(fill = type), shape =21, width = 0.2) +
+  # facet_nested_wrap(~age_groups_all_foodtype, nrow = 1) +
+  scale_fill_frontiers() +
+  theme_ipsum()
+
+
+```
+
+```{r}
+
+ggplot(ko_cor_sum, aes(type, mean)) + 
+  geom_col(aes(fill = type), position = 'dodge', color = 'black') +
+  geom_errorbar(aes(ymin = mean-sd, ymax = mean + sd, group = type), position = 'dodge', width = 0.2) +
+  scale_fill_frontiers() +
+  theme_ipsum()
+  # facet_nested(cols=vars(age_groups_all_foodtype), scales = 'free_x')
+
+```
+
+
+
+
+
+## Permutational KO-wise wilcoxon rank sum test (via Sun et al.)
+
+### between Age group 1 and others
+
+```{r}
+
+perm.res.file <- paste0(res.dir, '/', res.dir, '.Perm.Results.rds')
+
+if( file.exists(perm.res.file) ) { 
+  
+  res <- readRDS(perm.res.file) 
+  
+  } else {
+  
+  res <- run_all_vs_ref(
+    preprocess = F,
+    wgs_file = "wgs_KO.tsv",
+    p2_file  = "picrust2_KO.tsv",
+    md_file  = "metadata.tsv",
+    wgs, 
+    p2, 
+    md,
+    var = var, 
+    ref = ref,
+    nperm = 1000,   # bump to 1000 for the paper
+    seed  = 12
+  )
+  
+}
+
+saveRDS(res, perm.res.file)
+```
+
+```{r}
+res$summary
+
+# res$permutations
+
+# assemble permutation draws
+perm_dt <- rbindlist(
+  lapply(names(res$permutations), function(nm) {
+         data.table(contrast = nm, 
+                    rho_perm_spear = res$permutations[[nm]]$spear,
+                    rho_perm_pear  = res$permutations[[nm]]$pear)
+  }
+))
+
+# compute 95% null bands + observed rho
+obs_dt <- copy(res$summary)
+```
+
+```{r, eval=FALSE}
+age_group_IDs <- gsub('All_', '', gsub('', '', names(res$permutations)))
+
+# Optional: save per-contrast permutation distributions for plots
+for (nm in names(res$permutations)) {
+  fwrite(data.table(rho = res$permutations[[nm]]), 
+         file = paste0(res.dir, '/', nm, '_permutations_results.tsv'), sep = '\t')
+}
+
+```
+
+
+
+### Ag1 vs Ag2
+```{r}
+ref  <- 1
+test <- 2
+
+ref  <- levels(metadata.WGS$age_groups_all_foodtype)[ref]
+test <- levels(metadata.WGS$age_groups_all_foodtype)[test]
+
+
+ref.samples  <- intersect(colnames(wgs), 
+                          metadata.WGS[metadata$age_groups_all_foodtype == ref, 'sample_ID']
+                          )
+#ref.samples  <- c('KO', ref.samples)
+
+
+test.samples <- intersect(colnames(wgs), 
+                          metadata.WGS[metadata$age_groups_all_foodtype == test, 'sample_ID']
+                          )
+#test.samples  <- c('KO', test.samples)
+
+cols <- c('KO', ref.samples, test.samples)
+
+
+res <- run_all_vs_ref(
+    preprocess = F,
+    wgs_file = "wgs_KO.tsv",
+    p2_file  = "picrust2_KO.tsv",
+    md_file  = "metadata.tsv",
+    wgs[, cols], 
+    p2[, cols],
+    md[age_groups_all_foodtype %in% c(ref, test), ],
+    var = var, 
+    ref = ref,
+    nperm = 100,   # bump to 1000 for the paper
+    seed  = 12
+  )
+
+perm_dt_Ag1.vs.Ag2  <- data.table(contrast = paste0(ref, ' vs ', test),
+                                  rho_perm_spear  = res$permutations[[1]]$spear,
+                                  rho_perm_pear = res$permutations[[1]]$pear)
+
+obs_dt_Ag1.vs.Ag2   <- copy(res$summary)
+
+
+res_Ag1.vs.Ag2      <- res
+
+```
+
+### Ag2 vs Ag3
+```{r}
+ref  <- 2
+test <- 3
+
+ref  <- levels(metadata.WGS$age_groups_all_foodtype)[ref]
+test <- levels(metadata.WGS$age_groups_all_foodtype)[test]
+
+
+ref.samples  <- intersect(colnames(wgs), 
+                          metadata.WGS[metadata$age_groups_all_foodtype == ref, 'sample_ID']
+                          )
+#ref.samples  <- c('KO', ref.samples)
+
+
+test.samples <- intersect(colnames(wgs), 
+                          metadata.WGS[metadata$age_groups_all_foodtype == test, 'sample_ID']
+                          )
+#test.samples  <- c('KO', test.samples)
+
+cols <- c('KO', ref.samples, test.samples)
+
+
+res <- run_all_vs_ref(
+    preprocess = F,
+    wgs_file = "wgs_KO.tsv",
+    p2_file  = "picrust2_KO.tsv",
+    md_file  = "metadata.tsv",
+    wgs[, cols], 
+    p2[, cols],
+    md[age_groups_all_foodtype %in% c(ref, test), ],
+    var = var, 
+    ref = ref,
+    nperm = 100,   # bump to 1000 for the paper
+    seed  = 12
+  )
+
+perm_dt_Ag2.vs.Ag3  <- data.table(contrast = paste0(ref, ' vs ', test),
+                                  rho_perm_spear  = res$permutations[[1]]$spear,
+                                  rho_perm_pear = res$permutations[[1]]$pear)
+
+obs_dt_Ag2.vs.Ag3   <- copy(res$summary)
+
+
+res_Ag2.vs.Ag3      <- res
+```
+
+
+### Ag3 vs Ag4
+```{r}
+ref  <- 3
+test <- 4
+
+ref  <- levels(metadata.WGS$age_groups_all_foodtype)[ref]
+test <- levels(metadata.WGS$age_groups_all_foodtype)[test]
+
+
+ref.samples  <- intersect(colnames(wgs), 
+                          metadata.WGS[metadata$age_groups_all_foodtype == ref, 'sample_ID']
+                          )
+#ref.samples  <- c('KO', ref.samples)
+
+
+test.samples <- intersect(colnames(wgs), 
+                          metadata.WGS[metadata$age_groups_all_foodtype == test, 'sample_ID']
+                          )
+#test.samples  <- c('KO', test.samples)
+
+cols <- c('KO', ref.samples, test.samples)
+
+
+res <- run_all_vs_ref(
+    preprocess = F,
+    wgs_file = "wgs_KO.tsv",
+    p2_file  = "picrust2_KO.tsv",
+    md_file  = "metadata.tsv",
+    wgs[, cols], 
+    p2[, cols],
+    md[age_groups_all_foodtype %in% c(ref, test), ],
+    var = var, 
+    ref = ref,
+    nperm = 100,   # bump to 1000 for the paper
+    seed  = 12
+  )
+
+perm_dt_Ag3.vs.Ag4  <- data.table(contrast = paste0(ref, ' vs ', test),
+                                  rho_perm_spear  = res$permutations[[1]]$spear,
+                                  rho_perm_pear = res$permutations[[1]]$pear)
+
+obs_dt_Ag3.vs.Ag4   <- copy(res$summary)
+
+
+res_Ag3.vs.Ag4      <- res
+```
+
+```{r}
+
+perm_dt <- rbind(
+  perm_dt_Ag1.vs.Ag2,
+  perm_dt_Ag3.vs.Ag4,
+  perm_dt_Ag2.vs.Ag3
+)
+
+obs_dt <- rbind(
+  obs_dt_Ag1.vs.Ag2,
+  obs_dt_Ag3.vs.Ag4,
+  obs_dt_Ag2.vs.Ag3
+)
+
+```
+
+
+```{r}
+obs_dt[, contrast := factor(contrast, levels = unique(perm_dt$contrast))]
+
+
+null_band <- perm_dt[, .(rho_perm_spear_lo = quantile(rho_perm_spear, 0.025, na.rm=TRUE),
+                         rho_perm_spear_hi = quantile(rho_perm_spear, 0.975, na.rm=TRUE)),
+                     by = contrast]
+
+sum_plot <- merge(obs_dt[, ],
+                  null_band, by="contrast")
+
+sum_melt <- melt.data.table(sum_plot, id.vars = 'contrast')
+
+## combine observed and permuted rho
+perm_dt <- merge(perm_dt, sum_plot, by='contrast')
+
+```
+
+
+
+### Bar + error band summary across contrasts
+
+```{r, fig.width=12, fig.height=6}
+
+
+ggplot(sum_plot, aes(x = contrast, y = rho_obs_spear)) +
+  geom_hline(yintercept = 0, colour="grey85") +
+  geom_errorbar(aes(ymin = rho_perm_spear_lo, ymax = rho_perm_spear_hi), width = 0.2, linewidth = 2, alpha = 0.6, color = colorvec[4]) +
+  geom_point(size = 3, color = colorvec[1]) +
+  coord_flip() +
+  labs(y = "Observed inference correlation (Spearman ρ)\nwith 95% permutation null band",
+       x = NULL,
+       title = "Sun-style inference summary across contrasts") +
+  theme_bw()
+
+```
+
+
+### Null vs observed inference correlation (one panel per contrast)
+
+```{r, fig.width=12, fig.height=6}
+
+
+# density of null with a vertical line at observed
+ggplot(perm_dt, aes(rho_perm_spear)) +
+  geom_density() +
+  geom_vline(data = obs_dt, aes(xintercept = rho_obs_spear), linetype = 2) +
+  facet_wrap(~ contrast, scales = "free_y") +
+  labs(x = "Inference correlation (Spearman ρ) under permutation null",
+       y = "Density",
+       title = "Inference test (Sun et al.): observed ρ vs permuted null") +
+  theme_bw()
+
+```
+
+
+```{r, fig.width=12, fig.height=6}
+
+# density of null with a vertical line at observed
+ggplot(perm_dt, aes(contrast, rho_perm_spear, fill=contrast)) +
+  geom_violin() +
+  geom_jitter() +
+  geom_hline(aes(yintercept = rho_obs_spear), linetype = 2) +
+  facet_wrap(~ contrast, scales = "free") +
+  labs(y = "Inference correlation (Spearman ρ) under permutation null",
+       #y = "Density",
+       title = "Inference test (Sun et al.): observed ρ vs permuted null") +
+  theme_ipsum() +
+  theme(axis.text.x = element_blank())
+
+```
+
+
+### “Agreement scatter” of KO-wise signed log-p {.tabset}
+This reproduces Sun’s core diagnostic: each point is a KO; x = signed log10-p from WGS; y = from PICRUSt2.  
+We use hexbin to de-clutter (official ggplot2 guidance).
+
+#### All_Ag1_breastmilk VS All_Ag2_breastmilk/complementary
+```{r, fig.width=12, fig.height=6, eval=T}
+# contrast
+ref <- 'All_Ag1_breastmilk'
+lvl <- lvls[1]
+
+
+A <- signed_logp_twolevel(wgsR, md, "age_groups_all_foodtype", ref, lvl)  # WGS
+B <- signed_logp_twolevel(p2R , md, "age_groups_all_foodtype", ref, lvl)  # PICRUSt2
+M <- merge(A, B, by="KO", suffixes=c("_WGS","_P2"))
+
+
+ggplot(M, aes(Pt_WGS, Pt_P2)) +
+  geom_hex() +  # hexbin: better than scatter for thousands of KOs
+  geom_abline(slope=1, intercept=0, linetype=2) +
+  labs(x = "WGS signed log10(p)  (Wilcoxon, ref vs test)",
+       y = "PICRUSt2 signed log10(p)",
+       title = sprintf("KO-wise inference agreement: %s vs %s", ref, lvl)) +
+  theme_bw()
+
+ggplot(M, aes(Pt_WGS, Pt_P2)) +
+  geom_point() +  # hexbin: better than scatter for thousands of KOs
+  geom_abline(slope=1, intercept=0, linetype=2) +
+  labs(x = "WGS signed log10(p)  (Wilcoxon, ref vs test)",
+       y = "PICRUSt2 signed log10(p)",
+       title = sprintf("KO-wise inference agreement: %s vs %s", ref, lvl)) +
+  theme_bw()
+
+
+```
+
+#### All_Ag2_breastmilk/complementary VS All_Ag3_transition_to_solid
+```{r, fig.width=12, fig.height=6, eval=T}
+# contrast
+ref <- lvls[1] # 'All_Ag1_breastmilk'
+lvl <- lvls[2]
+
+
+A <- signed_logp_twolevel(wgsR, md, "age_groups_all_foodtype", ref, lvl)      # WGS
+B <- signed_logp_twolevel(p2R , md, "age_groups_all_foodtype", ref, lvl)      # PICRUSt2
+M <- merge(A, B, by="KO", suffixes=c("_WGS","_P2"))
+
+
+ggplot(M, aes(Pt_WGS, Pt_P2)) +
+  geom_hex() +  # hexbin: better than scatter for thousands of KOs
+  geom_abline(slope=1, intercept=0, linetype=2) +
+  labs(x = "WGS signed log10(p)  (Wilcoxon, ref vs test)",
+       y = "PICRUSt2 signed log10(p)",
+       title = sprintf("KO-wise inference agreement: %s vs %s", ref, lvl)) +
+  theme_bw()
+
+ggplot(M, aes(Pt_WGS, Pt_P2)) +
+  geom_point() +  # hexbin: better than scatter for thousands of KOs
+  geom_abline(slope=1, intercept=0, linetype=2) +
+  labs(x = "WGS signed log10(p)  (Wilcoxon, ref vs test)",
+       y = "PICRUSt2 signed log10(p)",
+       title = sprintf("KO-wise inference agreement: %s vs %s", ref, lvl)) +
+  theme_bw()
+
+
+```
+
+#### All_Ag3_transition_to_solid VS All_Ag4_solid_diet_halfyear
+```{r, fig.width=12, fig.height=6, eval=T}
+# contrast
+ref <- lvls[2] # 'All_Ag1_breastmilk'
+lvl <- lvls[3]
+
+
+A <- signed_logp_twolevel(wgsR, md, "age_groups_all_foodtype", ref, lvl)      # WGS
+B <- signed_logp_twolevel(p2R , md, "age_groups_all_foodtype", ref, lvl)      # PICRUSt2
+M <- merge(A, B, by="KO", suffixes=c("_WGS","_P2"))
+
+
+ggplot(M, aes(Pt_WGS, Pt_P2)) +
+  geom_hex() +  # hexbin: better than scatter for thousands of KOs
+  geom_abline(slope=1, intercept=0, linetype=2) +
+  labs(x = "WGS signed log10(p)  (Wilcoxon, ref vs test)",
+       y = "PICRUSt2 signed log10(p)",
+       title = sprintf("KO-wise inference agreement: %s vs %s", ref, lvl)) +
+  theme_bw()
+
+ggplot(M, aes(Pt_WGS, Pt_P2)) +
+  geom_point() +  # hexbin: better than scatter for thousands of KOs
+  geom_abline(slope=1, intercept=0, linetype=2) +
+  labs(x = "WGS signed log10(p)  (Wilcoxon, ref vs test)",
+       y = "PICRUSt2 signed log10(p)",
+       title = sprintf("KO-wise inference agreement: %s vs %s", ref, lvl)) +
+  theme_bw()
+
+
+```
+
+```{r, fig.width=12, fig.height=6, eval=F}
+#### All_Ag1_breastmilk VS All_Ag5_solid_diet_oneyear
+
+# contrast
+lvl <- lvls[4]
+
+
+A <- signed_logp_twolevel(wgsR, md, "age_groups_all_foodtype", ref, lvl)      # WGS
+B <- signed_logp_twolevel(p2R , md, "age_groups_all_foodtype", ref, lvl)      # PICRUSt2
+M <- merge(A, B, by="KO", suffixes=c("_WGS","_P2"))
+
+
+ggplot(M, aes(Pt_WGS, Pt_P2)) +
+  geom_hex() +  # hexbin: better than scatter for thousands of KOs
+  geom_abline(slope=1, intercept=0, linetype=2) +
+  labs(x = "WGS signed log10(p)  (Wilcoxon, ref vs test)",
+       y = "PICRUSt2 signed log10(p)",
+       title = sprintf("KO-wise inference agreement: %s vs %s", ref, lvl)) +
+  theme_bw()
+
+```
+
+
+```{r, fig.width=12, fig.height=6, eval=F}
+#### All_Ag1_breastmilk VS All_Ag6_solid_diet_after_oneyear
+
+# contrast
+lvl <- lvls[5]
+
+
+A <- signed_logp_twolevel(wgsR, md, "age_groups_all_foodtype", ref, lvl)      # WGS
+B <- signed_logp_twolevel(p2R , md, "age_groups_all_foodtype", ref, lvl)      # PICRUSt2
+M <- merge(A, B, by="KO", suffixes=c("_WGS","_P2"))
+
+
+ggplot(M, aes(Pt_WGS, Pt_P2)) +
+  geom_hex() +  # hexbin: better than scatter for thousands of KOs
+  geom_abline(slope=1, intercept=0, linetype=2) +
+  labs(x = "WGS signed log10(p)  (Wilcoxon, ref vs test)",
+       y = "PICRUSt2 signed log10(p)",
+       title = sprintf("KO-wise inference agreement: %s vs %s", ref, lvl)) +
+  theme_bw()
+
+```
+
+
+
+
+
+### Category-level heatmap (KEGG L2)
+```{r}
+
+```
+
+
+### Complementary boxplots for KO detection metrics
+```{r, eval=F}
+# res_bin from earlier: columns sample, precision, recall, F1
+res_bin_md <- merge(res_bin, md[, .(sample, age_groups_all_foodtype)], by="sample")
+
+ggplot(res_bin_md, aes(age_groups_all_foodtype, F1)) +
+  geom_boxplot(outlier.size = 0.6) +
+  labs(x = "", y = "KO detection F1 vs WGS",
+       title = "KO presence/absence accuracy by group") +
+  theme_bw() + coord_flip()
+
+```
+
+
+
+
+## Presence, Absence, Accuracy, Precision and F1 score according to Matchado et al
+
+
+```{r}
+# presence threshold: >0 relative abundance (as in “reported KO terms”)
+presence_metrics <- function(wgs_rel, p2_rel, thres=0){
+  ko <- union(wgs_rel$KO, p2_rel$KO)
+  W  <- wgs_rel[match(ko, KO)][, -1, with=FALSE]; W[is.na(W)] <- 0
+  P  <- p2_rel[match(ko, KO)][,  -1, with=FALSE]; P[is.na(P)] <- 0
+  Wb <- W > thres
+  Pb <- P > thres
+  
+  Wb <- data.table(Wb)
+  Pb <- data.table(Pb)
+  
+  
+  prf <- function(w, p){
+    TP   <- sum(p & w)
+    FP   <- sum(p & !w)
+    FN   <- sum(!p & w)
+    prec <- ifelse(TP+FP==0, NA, TP/(TP+FP))
+    rec  <- ifelse(TP+FN==0, NA, TP/(TP+FN))
+    F1   <- ifelse(is.na(prec)||is.na(rec)||prec+rec==0, NA, 2*prec*rec/(prec+rec))
+    c(precision=prec, recall=rec, F1=F1, TP=TP, FP=FP, FN=FN)
+  }
+  #met <- mapply(function(j) prf(Wb[[j]], Pb[[j]]), seq_len(ncol(Wb)))
+  #met <- data.table(sample = colnames(Wb), t(met))
+  #met
+  
+  
+  # ensure same columns in same order
+  stopifnot(identical(names(Wb), names(Pb)))
+  
+  # add row index to keep KO rows aligned after melting
+  Wb[, idx := .I]; Pb[, idx := .I]
+  
+  # wide -> long for paired join
+  Wm <- melt.data.table(Wb, id.vars = "idx", variable.name = "sample", value.name = "w")
+  Pm <- melt.data.table(Pb, id.vars = "idx", variable.name = "sample", value.name = "p")
+  
+  # pair w & p by (idx, sample), then run prf() per sample
+  setkey(Wm, idx, sample); setkey(Pm, idx, sample)
+  met <- Wm[Pm][, as.list(prf(w, p)), by = sample][order(sample)]
+  met
+  
+}
+
+
+presence_res <- presence_metrics(wgsR, p2R, thres=0)
+
+presence_summary <- presence_res[, .(
+  median_precision = median(precision, na.rm=TRUE),
+  median_recall    = median(recall, na.rm=TRUE),
+  median_F1        = median(F1, na.rm=TRUE)
+)]
+
+```
+
+
+
+```{r}
+presence_res <- merge(presence_res, md, by='sample')
+```
+
+
+### Recall (Accuracy)
+```{r}
+ggplot(presence_res, aes(age_groups_all_foodtype, recall))  +
+  geom_boxplot(aes(fill = age_groups_all_foodtype), alpha=0.5, width=0.25) +
+  geom_point(aes(fill = age_groups_all_foodtype), shape=21, size=3) +
+  labs(y='Recall ( TP/(TP+FN) )', title = 'PICRUST2 Per-Sample Recall Metrics, compared to WGS') +
+  ylim(c(0,1)) +
+  theme_ipsum() +
+  theme(axis.title.y = element_text(size=15))
+```
+
+
+### Precision
+```{r}
+ggplot(presence_res, aes(age_groups_all_foodtype, precision))  +
+  geom_boxplot(aes(fill = age_groups_all_foodtype), alpha=0.5, width=0.25) +
+  geom_point(aes(fill = age_groups_all_foodtype), shape=21, size=3) +
+  labs(y='Precision ( TP/(TP+FP) )', title = 'PICRUST2 Per-Sample Precision Metrics, compared to WGS') +
+  ylim(c(0,1)) +
+  theme_ipsum() +
+  theme(axis.title.y = element_text(size=15))
+
+```
+
+
+### Precision VS Recall
+```{r, fig.height=12, fig.width=15}
+ggplot(presence_res, aes(precision, recall))  +
+  geom_point(aes(fill = age_groups_all_foodtype), shape=21, size=3) +
+  labs(y='Precision ( TP/(TP+FP) )', x = 'Recall ( TP/(TP+FN) )', title = 'PICRUST2 Per-Sample Precision Vs Recall, compared to WGS') +
+  geom_abline(slope = 1) +
+  ylim(c(0,1)) + xlim(c(0,1)) +
+  theme_ipsum() +
+  theme(axis.title.y = element_text(size=15))
+
+```
+
+
+
+### F1 score
+```{r}
+ggplot(presence_res, aes(age_groups_all_foodtype, F1))  +
+  geom_boxplot(aes(fill = age_groups_all_foodtype), alpha=0.5, width=0.25) +
+  geom_point(aes(fill = age_groups_all_foodtype), shape=21, size=3) +
+  labs(y='F1 score ( 2*prec*rec/(prec+rec) )', title = 'PICRUST2 Per-Sample Presence/absence Accuracy, compared to WGS') +
+  ylim(c(0,1)) +
+  theme_ipsum() +
+  theme(axis.title.y = element_text(size=15))
+
+```
+
+
+
+### Precision–Recall “dumbbell” per sample
+
+```{r, fig.height=20, fig.width=22}
+dd <- melt.data.table(copy(presence_res)[, .(sample, precision, recall, F1)],
+           id.vars = "sample", variable.name = "metric", value.name = "val")
+dd <- dcast.data.table(dd, sample ~ metric, value.var = "val")
+
+dd <- merge(dd, md, by='sample')
+
+dd[, sample := factor(sample, levels = sample[order(pmax(precision, recall, na.rm=TRUE))])]
+
+
+ggplot(dd) +
+  geom_segment(aes(x = sample, xend = sample, y = precision, yend = recall), alpha = 0.4) +
+  geom_point(aes(sample, precision, colour = age_groups_all_foodtype), size = 1.6) +
+  geom_point(aes(sample, recall, colour = age_groups_all_foodtype),   size = 1.6) +
+  coord_flip() +
+  labs(x = NULL, y = "Value", title = "Precision (left) vs Recall (right) per sample") +
+  theme_bw() 
+  #+ facet_nested(rows=vars(age_groups_all_foodtype), scales='free_y', independent='y')
+
+```
+
+
+
+
+# END ANALYSIS
+
+
+
+
+## Export data
+```{r}
+save.image(paste0(res.dir, '/', res.dir, '.RData'), compress = 'xz')
+
+
+fwrite(dd,               paste0(res.dir, '/', res.dir, '_detection_metrics', '.tsv'), sep='\t')
+
+fwrite(perm_dt,          paste0(res.dir, '/', res.dir, '_permuted_corrs', '.tsv'), sep='\t')
+
+fwrite(naive_correls,    paste0(res.dir, '/', res.dir, '_naive_correls', '.tsv'), sep='\t')
+
+
+fwrite(ko_cor_dt,        paste0(res.dir, '/', res.dir, '_ko_cor_dt', '.tsv'), sep='\t')
+
+fwrite(dist_concordance, paste0(res.dir, '/', res.dir, '_dist_concordance', '.tsv'), sep='\t')
+
+fwrite(clr_cor_dt,       paste0(res.dir, '/', res.dir, '_clr_cor_dt', '.tsv'), sep='\t')
+
+
+
+
+```
+
+
+
+```{r bib, include=FALSE}
+# KEEP THIS AT THE END OF THE DOCUMENT TO GENERATE A LOCAL bib FILE FOR PKGS USED
+knitr::write_bib(sub("^package:", "", grep("package", search(), value=TRUE)), file='skeleton.bib')
+```
+

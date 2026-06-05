@@ -1,0 +1,14 @@
+*.R text eol=lf
+*.Rmd text eol=lf
+*.md text eol=lf
+*.tsv text eol=lf
+*.csv text eol=lf
+*.docx binary
+*.xlsx binary
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.jfif binary
+*.rds binary
+*.RData binary

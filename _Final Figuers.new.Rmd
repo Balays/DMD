@@ -1,0 +1,1429 @@
+---
+title: "Final Figures"
+author: "Balázs Kakuk"
+date: "2025-12-20"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = F, fig.align = 'center', fig.height = 10, fig.width = 30, warning = T, message = T, error = F)
+
+##
+##### Import libraries and functions
+library(tidyverse)
+library(ggpubr)
+library(factoextra)
+library(FactoMineR)
+library(ggrepel)
+library(phyloseq, quietly = T)
+library(DESeq2)
+library(data.table)
+library(ggsci)
+library(hrbrthemes)
+library(ggh4x)
+library(RColorBrewer)
+library(stringr); library(stringi)
+library(purrr)
+library(reshape2)
+library(ComplexHeatmap)
+library(circlize)
+library(vegan)
+library(pairwiseAdonis)
+library("ape")
+library("ggtree")
+library(UpSetR)
+library(genefilter)
+library(viridis)
+library(networkD3)
+library(Maaslin2)
+library(readr)
+library(viridis)
+library(cowplot)
+
+
+load_prev <- F
+
+if ( load_prev ) {
+  
+  res.dir      <- 'DMD_kraken2_K2.standard'
+  load(paste0(res.dir,'.RData'))
+  
+}
+
+### Own functions
+misc.dir    <- 'C:/GitHub/Rlyeh/R'
+minitax.dir <- 'C:/GitHub/minitax/R'
+
+if (.Platform$OS.type!="windows") {
+
+  minitax.dir  <- paste0('/mnt/', gsub(':', '/', tolower(gsub('/.*', '', minitax.dir))),
+                         stri_replace_first_regex(minitax.dir, '.*:\\/', '')
+  )
+
+  misc.dir  <- paste0('/mnt/', gsub(':', '/', tolower(gsub('/.*', '', misc.dir))),
+                      stri_replace_first_regex(misc.dir, '.*:\\/', '')
+  )
+
+}
+
+for(f in list.files(misc.dir,    '*.R', full.names = T)) { try({source(f)}) }
+for(f in list.files(minitax.dir, '*.R', full.names = T)) { try({source(f)}) }
+
+bam.flags           <- fread(paste0(misc.dir, '/bam.flags.tsv'))
+gff_compare_classes <- fread(paste0(misc.dir, '/gff_compare.txt'))
+nproc <- 48
+
+#### ####
+
+
+#### Fonts
+library(extrafont)
+font_import('Fonts', T, F)         # May take a while
+loadfonts(device="win")
+
+
+## color palette
+alpha   <- 0.9
+pal.man <- c(brewer.pal(7, 'Set1'), brewer.pal(8, 'Accent')[c(1,2,6)], brewer.pal(8, 'Set2')[c(1,3,5,6,7)], brewer.pal(8, 'Dark2') )
+pal.man <- c(colorvec[c(8,32,12:14,17,24,1:2,4,7,5,6,3,10,11,27:28,9,29)], 'grey', 'black')
+pal.man <- alpha(c(pal.man, pal.man), alpha)
+
+```
+
+
+# ENA Metadata
+```{r}
+
+ena_mt <- fread('article/runs-2026-02-23T09_48_19.csv')
+
+ena_mt[, .N, .(instrumentModel)]
+
+ena_mt[, sample  := gsub('webin-reads-Canfam_stool_', '', alias)]
+
+ena_mt[, Vregion := fifelse(grepl('WGS', sample), 'WGS', '16S')]
+
+ena_mt[, sample_name  := gsub('_WGS', '', sample)]
+
+up_dt <- dcast.data.table(
+  unique(ena_mt[, .(sample_name, Vregion, fill = T)]), ... ~ Vregion, value.var = 'fill', fill = F)
+
+message('Number of samples in WGS: \n', 
+        length(unique(ena_mt[Vregion == 'WGS', sample_name])) )
+
+message('Number of samples in 16S: \n', 
+        length(unique(ena_mt[Vregion == '16S', sample_name])) )
+
+
+message('Samples not present in 16S, but present in WGS: \n', 
+        paste(up_dt[`16S` == F, sample_name], collapse = '; '))
+
+message('Samples not present in WGS, but present in 16S: \n', 
+        paste(up_dt[`WGS` == F, sample_name], collapse = '; '))
+
+
+
+# Import metadata
+metafilt <- fread('metadata_DMD_202503.KB.tsv')
+
+metafilt[,.N, target.subfragment]
+```
+
+
+# Figures 
+
+## Figure 1
+
+```{r}
+Fig_1A <- read_rds( 'Final Figures.v1/Fig1_A.rds' )
+
+Fig_1B <- read_rds( 'DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/species_overlap_Euler.rds' )
+
+Fig_1D <- read_rds( 'DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/species_permanova.rds' )
+
+Fig_1E <- read_rds( 'Final Figures.v1/SuppFig1_A.rds' )
+
+Fig_1F <- read_rds( 'DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/betadisper.rds' )
+
+Fig_1G <- fread(    'DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/unclass_summary.tsv')
+
+
+ht_list <- readRDS(  'DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/HeatMapComplex.rds')
+
+ht_list <- readRDS(  'DMD_WGS_kraken2_standard/HeatMapComplex.rds')
+
+```
+
+
+### D
+```{r}
+ranks <-  c('superkingdom', 'phylum', 'class', 'order', 'family', 'genus', 'species')
+
+permanova.full     <- fread('DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/permanova.full.tsv' )
+permanova.full[, group := factor(group, levels = c('age_groups_all_foodtype', 'target.subfragment', 'Residual'))]
+
+permanova.full[, level := factor(level, levels = ranks)]
+
+permanova.full.phy <- permanova.full[#level == 'phylum' & 
+                                       group != 'Total']
+
+
+perm.gg <- 
+  ggplot(permanova.full.phy, aes(x=group, y=R2)) + 
+    geom_bar(aes(fill=group), stat="identity",  color='black') +
+  scale_fill_aaas() +
+   # Add a label with the p-value and significance
+    geom_label(
+      data = permanova.full.phy[!group %in% c('Total', 'Residual'),],
+      mapping = aes(
+        #x = (x_start + x_end) / 2,  # Midpoint between ZHMW and ZMB
+        #y = ymax,
+        label = paste0("p=", format(Pr..F., digits = 2)), fontface='italic'
+      ),
+      size = 4, vjust = -0.75, color = "black"
+    ) +
+    geom_label(
+      data = permanova.full.phy[!group %in% c('Total', 'Residual') & !is.na(label),],
+      mapping = aes(
+        #x = (x_start + x_end) / 2,  # Midpoint between ZHMW and ZMB
+        #y = ymax,
+        label = paste0(label), fontface='bold'
+      ),
+      size = 7, vjust = 0.75, color = "black"
+    ) +
+    #"skyblue"
+    labs(#title="Contribution of Terms to the Total Variability",
+         y="PERMANOVA R2 value",
+         x="term") +
+    theme_ipsum() +
+    theme(axis.text.x  = element_text(angle=45, hjust=1),
+          #axis.title.x = element_blank(),
+          legend.position = 'none') +
+  #coord_flip() +
+  facet_wrap(~level, nrow = 1)
+
+Fig_1D <- perm.gg
+
+perm.gg
+
+
+```
+
+## ????
+```{r}
+# source("C:/GitHub/Rlyeh/R/dt.from.PS.R", echo = TRUE)
+```
+
+
+### C
+```{r, fig.height=18, fig.width = 34}
+
+ps     <- read_rds( 'DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/ord_ps.glom.norm.top.rds')
+
+summarise.samples <- c('Vregion', 'age_groups_all_foodtype')
+glom_taxa = T
+
+t <- 'order'
+
+## plotting function for barplots
+plotfun <- function(ps, x='sample_name', t=t, fill=t) {
+  plot_bar(ps, x=x, fill=fill
+         ) + 
+    scale_fill_manual(values=as.character(pal.man)) +
+    guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+    theme_ipsum() + 
+    theme(legend.position="right", 
+          panel.spacing.x = unit(.1, 'mm'),
+          axis.text.x = element_text(angle = 90), #blank(),
+          axis.title.x = element_blank()) +
+    # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+    facet_nested(cols   = vars(age_groups_all_foodtype, sample),
+                 rows   = vars(target.subfragment),
+                 scales = 'free',
+                 independent = 'x'
+                 )
+}
+Fig_1C <- plotfun(ps, t=t, fill=t) + ggtitle('All Litters')
+
+ggsave('Final Figures/Fig1_C.v1.png', Fig_1C, height=18, width = 40)
+
+
+
+top20.sum.dt <- dt.from.ps(ps, glom_samples = T, summarise.samples = summarise.samples, glom_taxa = glom_taxa, t = t)
+
+top20.dt     <- dt.from.ps(ps, glom_samples = F, glom_taxa = glom_taxa, t = t)
+
+
+top20.dt[, sum_count  := sum(count), by = sample]
+top20.dt[, norm_count := count / sum_count]
+
+top20.sum.dt <- top20.dt[, .(mean_abund = mean(norm_count),
+                             sd_abund   = sd(  norm_count)), by = c(summarise.samples, t)]
+
+
+top20.sum.dt <- top20.sum.dt[, ':=' (lower = mean_abund-sd_abund, upper = mean_abund + sd_abund)]
+
+top20.sum.dt <- top20.sum.dt[, lower := fifelse(lower < 0, 0, lower)]
+
+  
+Fig_1C <-  ggplot(top20.sum.dt, aes(Vregion, mean_abund, fill=order)
+         ) + 
+  geom_col(position = 'dodge', color = 'black')  +
+  geom_errorbar(aes(ymin = lower, ymax = upper), position = position_dodge2(width = 0.5, padding = 0.5)) +
+  scale_fill_manual(values=as.character(pal.man)) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position="right", 
+        panel.spacing.x = unit(.1, 'mm'),
+        strip.text   = element_text(face = 'italic'),
+        axis.text.x  = element_text(angle = 90), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested_wrap(~order + age_groups_all_foodtype, ncol = 20,
+               scales = 'free',
+               # independent = 'x'
+               ) 
+  # + coord_flip()
+
+# Fig_1C
+
+ggsave('Final Figures/Fig1_C.png', Fig_1C, height=18, width = 40)
+```
+
+### F
+```{r}
+
+# Fig1F
+ggsave('Final Figures/Fig1_F.png', Fig_1F, height=18, width = 40)
+
+Fig_1F
+```
+
+
+### G
+```{r, fig.height = 7, fig.width = 14}
+Fig_1G <- fread(    'DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/unclass_summary.tsv')
+
+unclass.summary <- Fig_1G
+
+my_cols <- c("#1b9e77", "#7570b3", "#8d2012", "#345f92")
+
+func <- scales::label_comma()
+func(100000)
+labelfun <- function(x) paste( func(x / 1000), 'K', sep=' ')
+#labelfun(1000000000)
+
+plot_data <- rbind(
+      unclass.summary[Variable %in% c('Bacterial Read Count'), .(value = sum(value)), by = .(Variable, age_groups_all_foodtype, target.subfragment)]
+   #, unclass.summary[Variable %in% c('Viral Read Count') & target.subfragment == 'whole genom', .(value = sum(value)), by = .(Variable, age_groups_all_foodtype, target.subfragment)]
+    )
+plot_data[target.subfragment == 'whole genom', target.subfragment := 'WGS' ]
+#plot_data[, age_groups_all_foodtype := 'WGS' ]
+
+Fig_1G <- ggplot(
+    plot_data,
+    aes(age_groups_all_foodtype, value)) + 
+  geom_col(aes(fill=age_groups_all_foodtype), position = 'stack', color='black') +
+  scale_fill_manual(values = my_cols) +
+  scale_y_continuous(
+    labels = function(x) paste( func(x / 1000), 'K', sep=' ')
+      # scales::label_comma()
+    ) +
+  # coord_flip() +
+  theme_ipsum() +
+  theme(axis.text.x  = element_blank(),
+        axis.title.x = element_blank() ) +
+  facet_nested_wrap(
+      ~ Variable + target.subfragment, nrow = 1,
+      # cols = vars(Variable, target.subfragment), 
+      # rows = vars(age_groups_all_foodtype),
+      scales = 'free')
+
+
+# Fig1G
+ggsave('Final Figures/Fig1_G.png', Fig_1G, height = 7, width = 14, bg = 'white')
+
+
+Fig_1G
+
+```
+
+### Heatmap
+```{r}
+library(ComplexHeatmap)
+
+ps.dists_m  <- ht_list[[1]]
+ha_top      <- ht_list[[2]]
+ha_right    <- ht_list[[3]]
+Hclust_tree <- ht_list[[4]]
+
+png(
+  filename = paste0('Final Figures/HeatMap Ordered Complex.png'),
+  width    = 4000,   # pixels
+  height   = 3200,   # pixels
+  res      = 300     # DPI
+)
+
+
+# Create the heatmap
+ht <- Heatmap(ps.dists_m,
+        name = "Distance",
+        
+        heatmap_legend_param = list(title = "Distance"),
+        top_annotation = ha_top,
+        right_annotation = ha_right, 
+        
+        show_row_names = F,
+        show_column_names = F,
+        row_names_gp = gpar(fontsize = 10),
+        column_names_gp = gpar(fontsize = 10),
+        
+        cluster_rows    = Hclust_tree,
+        cluster_columns = Hclust_tree,
+ 
+        show_row_dend    = TRUE,
+        show_column_dend = TRUE,
+       )
+
+
+draw(ht)
+dev.off()
+
+ht
+```
+
+
+
+```{r, fig.width = 18, fig.height = 10 }
+library(ggplot2)
+library(grid)
+library(png)
+
+img <- readPNG("DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean_top20_species_counts_3.png")
+g   <- rasterGrob(img, interpolate = TRUE)
+
+p <- ggplot() +
+  annotation_custom(g, xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf) +
+  theme_void()
+
+# p
+```
+
+
+```{r, fig.width = 18, fig.height = 10 }
+ps.all <- readRDS("DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean_PS.rds")
+ps     <- ps.all
+top    <- 20
+add.GS.taxa <- F
+metadata <- data.frame(ps.all@sam_data)
+
+n <- 7
+
+t <- rank_names(ps)[n]
+
+## glomerate at n taxonomic level, regardless of lineage
+#if (!all(taxa_names(ps) == data.frame(ps@tax_table$species))) {
+  ps.glom <- tax_glom_fast2(ps, rank=t, rank_level=n, ignore_lineage = T)  
+#} else {
+#  ps.glom <- ps
+#}
+
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps = ps.glom, norm = 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+  top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## normalize PS object per taxon sums
+ps.glom.norm       <- norm.ps(ps.glom, 'sum')
+
+## top20 taxa from the glomerated at specific tax level
+top.taxa           <- names(sort(taxa_sums(ps.glom.norm), decreasing=TRUE))[1:top]
+
+## add all Gold standard taxa?
+if (add.GS.taxa) {
+  top.taxa  <- unique(c(top.taxa, taxtab.gs[,t]))
+}
+
+## prune normalized taxa
+ps.glom.norm.top   <- prune_taxa(top.taxa, ps.glom.norm)
+## prune taxa
+ps.glom.top        <- prune_taxa(top.taxa, ps.glom)
+
+## get data
+ps.data.glom.top  <- df.from.ps(ps.glom.top,   comb=F)
+ps.data.glom      <- df.from.ps(ps.glom,       comb=F)
+ps.data.glom.norm <- df.from.ps(ps.glom.norm,  comb=F)
+
+
+ps.data.glom.sum <- data.table(melt(ps.data.glom.norm, id.vars = 1, value.name = 'abundance', variable.name = 'sample'))
+
+age.group.sum    <- copy(ps.data.glom.sum)
+setnames(age.group.sum, t, 'taxon')
+age.group.sum    <- merge(age.group.sum, metadata, by='sample')
+age.group.sum    <- age.group.sum[, .(mean_abundance = mean(abundance), sd_abundance = sd(abundance)), 
+                                     by=.(taxon, target.subfragment, age_groups_all_foodtype)]
+
+```
+
+
+```{r, fig.width=18, fig.height=10}
+p <- ggplot(age.group.sum[taxon %in% top.taxa, ], 
+       aes(x=target.subfragment, y=mean_abundance, fill=taxon) ) +
+  geom_col(color = 'black') + 
+  scale_fill_manual(values=as.character(pal.man)) +
+  guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+  theme_ipsum() + 
+  theme(legend.position="right", 
+        panel.spacing.x = unit(1.5, 'mm'),
+        legend.text  = element_text(face  = 'italic'), #blank(),
+        strip.text   = element_text(size = 13),
+        axis.text.x  = element_text(angle = 90), #blank(),
+        axis.title.x = element_blank()) +
+  # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+  facet_nested(cols   = vars(age_groups_all_foodtype),
+               #rows   = vars(target.subfragment),
+               scales = 'free',
+               independent = 'x'
+               )
+  # + ggtitle(paste0('Mean abundance of top', top, ' taxa'))
+
+p
+
+ggsave('Final Figures/Fig1_F.png', p, width = 18, height = 10, bg = 'white')
+
+```
+
+
+
+
+# Combine and Rename
+
+## Fig 1
+```{r, fig.height=15, fig.width=30}
+library(cowplot)
+
+## Fig_1A Readcounts
+mF_1A <- ggplotGrob(Fig_1G)
+
+## Fig_1B Pairwise bray-curtis
+mF_1B <- readRDS(file.path("DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/paired_WGS_bray_distance.rds"))
+
+
+## Fig_1C PCoA
+mF_1C <- ggplotGrob(Fig_1F)
+
+
+## Fig_1D Permanova
+mF_1D <- ggplotGrob(Fig_1D)
+
+
+## Fig_1E Euler
+mF_1E <- Fig_1B
+
+
+## Fig_1F Barplot
+mF_1F <- p
+```
+
+
+```{r, fig.height=15, fig.width=30}
+# Fig1 Horizontal
+
+mF_full <- plot_grid(
+  plot_grid(mF_1A, 
+            mF_1C, mF_1D,  ncol = 1, labels = c('A', 'B', 'C') ),
+  plot_grid(
+    plot_grid(mF_1B + ggtitle(NULL), mF_1E, nrow = 1, labels = c('D', 'E'), rel_widths = c(1, 0.4 ) ),
+    mF_1F, ncol = 1, labels = c('', 'F') ,
+  rel_heights = c(1, 1.5) ),
+  ncol = 2,
+  rel_widths = c(1, 1)
+)
+```
+
+
+```{r, fig.height=15, fig.width=30}
+# Rearrange on 2026.04.27.
+
+p_right <- plot_grid(mF_1C, 
+                     plot_grid(mF_1B + ggtitle(NULL), mF_1E, nrow = 1, rel_widths = c(1, 0.5 ), labels = c('B', 'C')), 
+                     mF_1D,
+                     ncol = 1,
+                     labels = c('A', '', 'E')
+                     , rel_heights = c(0.8, 1, 1 )
+                     )
+
+#p_left <- plot_grid(mF_1D, mF_1F, ncol = 1, labels = c('E', 'F'), rel_heights = c(1, 1.4 ) )
+p_left  <- plot_grid(mF_1F, labels = c('D'))
+
+
+mF_full <- plot_grid(p_right, p_left, nrow = 1, rel_widths = c(0.9, 1))
+
+
+ggsave('Final Figures/Fig1_final.png', mF_full, height=15, width=30, bg = 'white')
+
+mF_full
+```
+
+
+```{r, fig.height=15, fig.width=30, eval=F}
+
+# Fig1 without read count barplots
+
+mF_full <- plot_grid(
+  plot_grid(# mF_1A, 
+              mF_1C, mF_1D,  ncol = 1, labels = c('A', 'B') ),
+  plot_grid(
+    plot_grid(mF_1B, mF_1E, nrow = 1, labels = c('C', 'D'), rel_widths = c(1, 0.4 ) ),
+  mF_1F, ncol = 1, labels = c('', 'E') ,
+  rel_heights = c(1, 1.5) ),
+  ncol = 2,
+  rel_widths = c(1, 1)
+)
+
+ggsave('Final Figures/Fig1_final.png', mF_full, height=15, width=30, bg = 'white')
+
+mF_full
+
+# SupFig S1
+
+ggsave('Final Figures/SupFig_S1.png', mF_1A, height=7, width=9, bg = 'white')
+
+```
+
+
+```{r, fig.height=15, fig.width=30, eval=F}
+# Fig1 Vertical
+
+mF_full <- plot_grid(
+  plot_grid(
+    #mF_1A, 
+    mF_1C, 
+    mF_1D, mF_1E,  nrow = 1, labels = c('A', 'C', 'D', 'E'), rel_widths = c(1, 1, 0.3, 0.4)
+  ),
+  mF_1B,
+  ncol = 1,
+  rel_heights = c(1, 2.5), labels = c('', 'B')
+)
+#ggsave('Final Figures/Fig1_final_vertical.png', mF_full, height=20, width=20, bg = 'white')
+#mF_full
+
+
+```
+
+
+
+
+## Fig 2
+
+
+### Fig 2A
+```{r, fig.width=12, fig.height=9}
+
+bray.df <- read_rds('DMD_WGS_kraken2_standard/bray.df.rds')
+
+# your palette (keep order aligned with levels(mod$group))
+my_cols <- c("#1b9e77", "#7570b3", "#8d2012", "#345f92")
+
+grp_levels <- levels(bray.df$age_groups_all_foodtype)
+col_map    <- setNames(my_cols, grp_levels)
+
+
+### NMDS v2: color = dog_alias; shape = host_diet_alias
+
+scatplot <- function(bray.df) {
+  ggplot(bray.df, 
+         aes(NMDS1, NMDS2)) +
+    geom_point(aes(shape      = Litter, #sequencing_date,
+                   color      = age_groups_all_foodtype), size=2) +
+    #geom_text_repel(aes(label = sample_name, color=group)) +  
+    scale_color_manual(values=col_map) +
+    guides(color = guide_legend(title = 'Age and Foodtype Group')) +
+    theme_ipsum() 
+} 
+
+pn2 <- scatplot(bray.df[,])
+pn2
+ggsave(paste0('Final Figures/Fig2_A.png'), pn2, width=12, height=9)
+
+
+mF_2A <- pn2
+
+```
+
+
+
+### Fig 2B
+```{r, fig.width = 10, fig.height = 18, eval=F}
+library(png)
+
+img <- readPNG("Final Figures/Fig2_B.png")
+g   <- rasterGrob(img, interpolate = TRUE)
+
+p <- ggplot() +
+  annotation_custom(g, xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf) +
+  theme_void()
+
+p
+
+ggsave('Final Figures/Fig2_B_mod.png', p, width = 10, height = 18, bg = 'white')
+
+mF_2B <- p
+```
+
+
+```{r, fig.width = 18, fig.height = 12, eval=T}
+
+ggc <- readRDS(paste0('DMD_WGS_kraken2_standard/MAASLIN_Species_all_comparisons_violin.rds'))
+
+ggc
+
+ggsave(paste0('Final Figures/Fig2_B.png' ), ggc, width = 18, height = 12, bg = 'white')
+
+mF_2B <- ggc
+
+```
+
+
+
+### Fig 2C
+```{r}
+
+## Fig 2C Heatmap
+mF_2C <- grid.grabExpr(draw(ht))
+
+```
+
+
+### Fig 2
+
+```{r, fig.height=15, fig.width=32}
+
+# Fig2 Horizontal
+
+mF_2 <- plot_grid(
+  plot_grid(mF_2A, mF_2B, ncol = 1, labels = c('A', 'B'), rel_heights = c(1, 1.5) ),
+  mF_2C,
+  ncol = 2,
+  labels = c('', 'C'),
+  rel_widths = c(1.7, 2)
+)
+
+ggsave('Final Figures/Fig2_final.png', mF_2, height=15, width=32, bg = 'white')
+
+mF_2
+
+
+```
+
+### Fig 2D and 2E
+```{r}
+
+ggtop20_p <- readRDS(paste0('DMD_WGS_kraken2_standard/ggtop20_p.rds'))
+
+ggtop20_s <- readRDS(paste0('DMD_WGS_kraken2_standard/ggtop20_s.rds'))
+
+mF_2D <- ggtop20_p
+mF_2E <- ggtop20_s
+
+```
+
+
+### Fig 2 Final
+
+```{r, fig.height=18, fig.width=44, eval = F}
+
+# Fig2 Horizontal
+
+mF_2 <- plot_grid(
+  plot_grid(
+    plot_grid(mF_2A + theme(legend.position = 'bottom'), mF_2B, nrow = 1, labels = c('A', 'B'), rel_widths = c(1, 1.5) ),
+    plot_grid(mF_2E, mF_2D, nrow = 1, labels = c('C', 'D'), rel_widths = c(1, 1 ) ),
+  ncol = 1),
+  mF_2C,
+  ncol = 2,
+  labels = c('', 'E'),
+  rel_widths = c(1.25, 1)
+)
+
+ggsave('Final Figures/Fig2_final.png', mF_2, height=18, width=44, bg = 'white', limitsize = F)
+
+mF_2
+
+
+```
+
+```{r, fig.height=18, fig.width=44}
+# Fig2 Horizontal
+
+mF_2 <- plot_grid(
+  plot_grid(mF_2A + theme(legend.position = 'bottom'), mF_2B, ncol = 1, labels = c('A', 'C'), rel_heights = c(1, 1.25) ),
+  mF_2C,
+  plot_grid(mF_2D, mF_2E,  ncol = 1, labels = c('D', 'E'), rel_widths = c(1, 1 ) ),
+  ncol = 3,
+  labels = c('', 'B', ''),
+  rel_widths = c(1, 1.8, 1)
+)
+
+ggsave('Final Figures/Fig2_final.png', mF_2, height=18, width=44, bg = 'white', limitsize = F)
+
+mF_2
+
+```
+
+```{r, fig.height=20, fig.width=22}
+# Fig2 Vertical
+
+mF_2 <- 
+plot_grid(
+  plot_grid(
+    plot_grid(mF_2A + theme(legend.position = 'bottom'), mF_2B, ncol = 1, labels = c('A', 'C'), rel_heights = c(1, 1.25) ),
+    mF_2C,
+    ncol = 2,
+    labels = c('', 'B'),
+    rel_heights = c(1, 1, 1)
+  ), 
+  plot_grid(mF_2D, mF_2E, ncol = 2, labels = c('D', 'E'), rel_widths = c(1, 1 ) ),
+  ncol = 1
+)
+  
+
+ggsave('Final Figures/Fig2_final_V.png', mF_2, height=20, width=22, bg = 'white', limitsize = F)
+
+mF_2
+
+```
+
+
+
+## Fig 3
+
+```{r, fig.height=20, fig.width=18, eval=F}
+img <- readPNG("Final Figures/Fig3_A.png")
+g   <- rasterGrob(img, interpolate = TRUE)
+
+p <- ggplot() +
+  annotation_custom(g, xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf) +
+  theme_void()
+
+mF_3A <- p
+
+
+##
+img <- readPNG("Final Figures/Fig3_B.png")
+g   <- rasterGrob(img, interpolate = TRUE)
+
+p <- ggplot() +
+  annotation_custom(g, xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf) +
+  theme_void()
+
+mF_3B <- p
+
+##
+img <- readPNG("Final Figures/Fig3_C.png")
+g   <- rasterGrob(img, interpolate = TRUE)
+
+p <- ggplot() +
+  annotation_custom(g, xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf) +
+  theme_void()
+
+mF_3C <- p
+```
+
+
+```{r}
+plotfun <- function(ps, x='sample_name', t=t, fill=t) {
+  plot_bar(ps, x=x, fill=fill
+         ) + 
+    scale_fill_manual(values=as.character(pal.man)) +
+    guides(fill = guide_legend(direction = "vertical", ncol = 1)) +
+    theme_ipsum() + 
+    theme(legend.position="right", 
+          legend.text  = element_text(face = 'italic'), 
+          axis.text.x  = element_text(angle = 90), #blank(),
+          axis.title.x = element_blank(),
+          panel.spacing.x = unit(1.5, 'mm')) +
+    # facet_grid(rows = vars(sequencing_date), cols = vars(DNA_isolation_method), scales = 'free')
+    facet_nested(cols   = vars(age_groups_all_foodtype),
+                 rows   = vars(target.subfragment),
+                 scales = 'free',
+                 independent = 'x'
+                 )
+}
+
+ps.glom.norm.top.spec <- readRDS('DMD_WGS_kraken2_standard/ps.glom.norm.top.spec.rds')
+
+t = 'species'
+
+p <- plotfun(ps.glom.norm.top.spec, x = 'col.var', fill=t) +
+  
+  #+ ggtitle('All Litters')
+  #+ 
+  facet_nested(cols   = vars( dog_alias),
+                       #rows   = vars(target.subfragment),
+                       scales = 'free_x',
+                       independent = 'x'
+                       )
+
+
+p
+
+mF_3A <- p
+
+
+```
+
+```{r}
+
+ 
+
+ggglmmsp2 <- readRDS('DMD_WGS_kraken2_standard/ggglmmsp2.rds')
+
+ggglmmsp1 <- readRDS('DMD_WGS_kraken2_standard/ggglmmsp1.rds')
+
+
+
+
+mF_3B <- ggglmmsp1
+
+
+mF_3C <- ggglmmsp2
+
+
+plot_grid(mF_3B, mF_3C, nrow = 1, labels = c('B', 'C'), rel_widths = c(1, 1) )
+```
+
+
+
+```{r, fig.height=24, fig.width=40}
+####
+# Fig3 Horizontal
+
+mF_3 <- plot_grid(
+  mF_3A,
+  plot_grid(mF_3B, mF_3C, nrow = 1, labels = c('B', 'C'), rel_widths = c(1, 1) ),
+  ncol = 1,
+  labels = c('A', ''),
+  rel_heights = c(1, 1.35)
+)
+
+ggsave('Final Figures/Fig3_final.png', mF_3, height=24, width=40, bg = 'white')
+
+mF_3
+
+
+
+```
+
+
+
+
+
+## Fig 6
+```{r, fig.height = 20, fig.width = 32,}
+
+ggf <- readRDS(paste0('DMD_megahit_SQM_R1.2_KEGG/Fig6_pathway.rds'))
+
+#cowplot::plot_grid(ggf, labels = c('X', 'Y', 'Z'))
+ggf
+
+ggsave(paste0('Final Figures', '/Fig6.png'), ggf, height = 20, width = 32, bg = 'white')
+
+```
+
+
+
+## Fig 6 arch
+```{r, fig.height=20, fig.width=8, eval=F}
+img <- readPNG("Final Figures/Fig6_A.png")
+g   <- rasterGrob(img, interpolate = TRUE)
+
+p <- ggplot() +
+  annotation_custom(g, xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf) +
+  theme_void()
+
+mF_6A <- p
+
+
+
+img <- readPNG("Final Figures/Fig6_B.png")
+g   <- rasterGrob(img, interpolate = TRUE)
+
+p <- ggplot() +
+  annotation_custom(g, xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf) +
+  theme_void()
+
+mF_6B <- p
+
+
+
+####
+# Fig6 Horizontal
+
+mF_6 <- plot_grid(
+  mF_6A,
+  mF_6B,
+  ncol = 1,
+  labels = c('A', 'B'),
+  rel_widths = c(1, 1)
+)
+
+ggsave('Final Figures/Fig6_final.png', mF_6, height=20, width=8, bg = 'white')
+
+mF_6
+```
+
+
+## Fig 7
+```{r}
+file.copy('DMD_16S_PICRUST2_VS_WGS_Comparison/Fig7.png', 'Final Figures/Fig7.png', overwrite = T)
+```
+
+
+
+
+# Merged Supplementary PDF File
+```{r}
+
+library(openxlsx)
+
+
+hs <- createStyle(
+  textDecoration = "BOLD", fontColour = "#FFFFFF", fontSize = 12,
+  fontName = "Arial Narrow", fgFill = "#4F80BD"
+)
+
+supptables <- list.files('article/Dóra Review/BALÁZSNAK - Supplementary Fileok', 'Supplementary Table.*.tsv', full.names = T)
+suppnames  <- gsub('.tsv', '', list.files('article/Dóra Review/BALÁZSNAK - Supplementary Fileok', 'Supplementary Table.*.tsv'))
+
+supplist   <- purrr::map(supptables[], fread, data.table = F)
+names(supplist) <- suppnames
+
+#supplist   <- supplist[c(1,8:18,2:7)]
+
+#supp_dt <- rbindlist(supplist)
+
+
+supplist.dims   <- data.table(names = names(supplist), rows = sapply(supplist, nrow), cols = sapply(supplist, ncol))
+
+is.suppdata     <- supplist.dims$cols >= 15 | supplist.dims$rows >= 1000
+
+suppdata        <- supplist[is.suppdata]
+
+supptables      <- supplist[!is.suppdata]
+
+###
+
+
+suppdata   <- list.files('article/Dóra Review/BALÁZSNAK - Supplementary Fileok', 'Supplementary Data.*.tsv', full.names = T)
+suppnames  <- gsub('.tsv', '', list.files('article/Dóra Review/BALÁZSNAK - Supplementary Fileok', 'Supplementary Data.*.tsv'))
+
+suppdata   <- purrr::map(suppdata[], fread, data.table = F)
+names(suppdata) <- suppnames
+
+
+
+write.xlsx(supptables, 
+       "article/Dóra Review/BALÁZSNAK - Supplementary Fileok/Supplementary Tables.xlsx", headerStyle = hs)
+
+
+write.xlsx(suppdata, 
+       "article/Dóra Review/BALÁZSNAK - Supplementary Fileok/Supplementary Data.xlsx", headerStyle = hs)
+
+```
+
+
+
+```{r}
+# install.packages(c("readxl", "gridExtra", "grid", "dplyr"))
+
+library(readxl)
+library(gridExtra)
+library(grid)
+library(dplyr)
+
+tables_to_pdf <- function(
+    x,
+    output_pdf = "tables.pdf",
+    rows_per_page = 35,
+    paper_width = 8.27,   # A4 portrait
+    paper_height = 11.69,
+    font_size = 7
+) {
+  # x can be either:
+  # 1) path to .xlsx
+  # 2) named list of data.frames / data.tables
+  
+  if (is.character(x) && length(x) == 1 && file.exists(x)) {
+    sheets <- excel_sheets(x)
+    tables <- setNames(
+      lapply(sheets, function(s) read_excel(x, sheet = s)),
+      sheets
+    )
+  } else if (is.list(x)) {
+    tables <- x
+    if (is.null(names(tables))) {
+      names(tables) <- paste0("Table_", seq_along(tables))
+    }
+  } else {
+    stop("x must be either an Excel file path or a list of tables.")
+  }
+  
+  pdf(output_pdf, width = paper_width, height = paper_height)
+  on.exit(dev.off(), add = TRUE)
+  
+  for (tab_name in names(tables)) {
+    df <- as.data.frame(tables[[tab_name]])
+    
+    if (nrow(df) == 0) {
+      grid.newpage()
+      grid.text(paste(tab_name, "\nEmpty table"), gp = gpar(fontsize = 14))
+      next
+    }
+    
+    n_pages <- ceiling(nrow(df) / rows_per_page)
+    
+    for (i in seq_len(n_pages)) {
+      idx <- ((i - 1) * rows_per_page + 1):min(i * rows_per_page, nrow(df))
+      page_df <- df[idx, , drop = FALSE]
+      
+      grid.newpage()
+      
+      title <- paste0(tab_name, " — page ", i, " / ", n_pages)
+      grid.text(
+        title,
+        x = 0.5,
+        y = 0.97,
+        gp = gpar(fontsize = 12, fontface = "bold")
+      )
+      
+      tg <- tableGrob(
+        page_df,
+        rows = NULL,
+        theme = ttheme_minimal(
+          base_size = font_size,
+          core = list(fg_params = list(cex = 0.8)),
+          colhead = list(fg_params = list(fontface = "bold", cex = 0.85))
+        )
+      )
+      
+    pushViewport(viewport(
+      x = 0.5,
+      y = 0.45,
+      width = 0.98,
+      height = 0.88
+    ))
+  
+    grid.draw(tg)
+  
+    popViewport()
+    
+    }
+  }
+  
+  invisible(output_pdf)
+}
+```
+
+
+
+```{r}
+
+tables_pdf <- tables_to_pdf(
+  x = "article/Dóra Review/BALÁZSNAK - Supplementary Fileok/Supplementary Tables.xlsx",
+  output_pdf = "article/Dóra Review/BALÁZSNAK - Supplementary Fileok/Supplementary Tables.pdf",
+  rows_per_page = 50
+)
+
+```
+
+
+
+```{r}
+# install.packages(c("magick", "qpdf"))
+
+library(magick)
+
+image_to_pdf <- function(
+    input,
+    output_pdf = NULL,
+    density = 300,
+    quality = 100
+) {
+
+  # input:
+  # - single image
+  # - vector of image files
+  # - directory containing images
+
+  if (length(input) == 1 && dir.exists(input)) {
+
+    files <- list.files(
+      input,
+      pattern = "\\.(png|jpg|jpeg|tif|tiff|bmp|webp)$",
+      full.names = TRUE,
+      ignore.case = TRUE
+    )
+
+  } else {
+
+    files <- input
+  }
+
+  if (length(files) == 0) {
+    stop("No image files found.")
+  }
+
+  if (is.null(output_pdf)) {
+
+    output_pdf <- paste0(
+      tools::file_path_sans_ext(basename(files[1])),
+      ".pdf"
+    )
+  }
+
+  # preserve ordering
+  files <- sort(files)
+
+  img <- image_read(files)
+
+  # improve rendering quality
+  img <- image_density(img, density)
+
+  image_write(
+    img,
+    path = output_pdf,
+    format = "pdf",
+    quality = quality
+  )
+
+  message("PDF written to: ", normalizePath(output_pdf))
+
+  invisible(output_pdf)
+}
+```
+
+
+```{r}
+image_to_pdf2 <- function(
+    input,
+    output_pdf = "images.pdf",
+    density = 300
+) {
+
+  library(magick)
+  library(grid)
+
+  if (length(input) == 1 && dir.exists(input)) {
+
+    files <- list.files(
+      input,
+      pattern = "\\.(png|jpg|jpeg|tif|tiff|bmp|webp)$",
+      full.names = TRUE,
+      ignore.case = TRUE
+    )
+
+  } else {
+
+    files <- input
+  }
+
+  files <- sort(files)
+
+  imgs <- image_read(files)
+
+  pdf(output_pdf)
+
+  for (i in seq_along(imgs)) {
+
+    title <- tools::file_path_sans_ext(
+      basename(files[i])
+    )
+
+    grid.newpage()
+
+    # title
+    grid.text(
+      label = title,
+      x = 0.5,
+      y = 0.97,
+      gp = gpar(
+        fontsize = 16,
+        fontface = "bold"
+      )
+    )
+
+    # image
+    grid.raster(
+      as.raster(imgs[i]),
+      x = 0.5,
+      y = 0.45,
+      width = unit(0.95, "npc"),
+      height = unit(0.6, "npc"),
+      interpolate = TRUE
+    )
+  }
+
+  dev.off()
+
+  invisible(output_pdf)
+}
+
+
+```
+
+```{r}
+
+suppfigs <- grep('*.arch', list.files('article/Dóra Review/dmd/Supp Figs', '*', full.names = T), invert = T, value = T)
+
+
+suppfig <- image_to_pdf2(
+  suppfigs,
+  "article/Dóra Review/dmd/Supplementary Figures.pdf"
+)
+
+#suppfig <- "article/Dóra Review/Dórának_final_figures/Supplementary Figures.pdf"
+```
+
+```{r}
+
+convert_docx_to_pdf <- function(docx_file, outdir = tempdir()
+                                ) {
+
+  cmd <- paste(
+    "libreoffice --headless --convert-to pdf",
+    shQuote(docx_file),
+    "--outdir",
+    shQuote(outdir)
+  )
+
+  system(cmd)
+
+  pdf_file <- file.path(
+    outdir,
+    paste0(tools::file_path_sans_ext(basename(docx_file)), ".pdf")
+  )
+
+  if (!file.exists(pdf_file)) {
+    stop("DOCX -> PDF conversion failed.")
+  }
+
+  return(pdf_file)
+}
+
+```
+
+
+
+```{r}
+#install.packages("qpdf")
+library(qpdf)
+
+docx_file <- "article/Dóra Review/BALÁZSNAK - Supplementary Fileok/Supplementary Legends.docx"
+
+# doc_pdf <- convert_docx_to_pdf(docx_file)
+# This didnt work, had to convert doc to pdf manually
+doc_pdf <- "article/Dóra Review/BALÁZSNAK - Supplementary Fileok/Supplementary Legends.pdf"
+```
+
+
+## Supplementary Results
+```{r}
+
+res_file <- "article/Dóra Review/BALÁZSNAK - Supplementary Fileok/SUPPLEMENTARY_RESULTS_Tomi_final.docx"
+
+res_pdf  <- "article/Dóra Review/BALÁZSNAK - Supplementary Fileok/SUPPLEMENTARY_RESULTS_Tomi_final.pdf"
+```
+
+## Supplementary Contents
+```{r}
+
+contents_doc <- "article/Dóra Review/BALÁZSNAK - Supplementary Fileok/Supplementary Contents.docx"
+
+contents_pdf  <- "article/Dóra Review/BALÁZSNAK - Supplementary Fileok/Supplementary Contents.pdf"
+```
+
+
+## Combine everything
+```{r}
+pdf_combine(
+  input = c(contents_pdf, res_pdf, doc_pdf, suppfig, tables_pdf),
+  output = "article/Dóra Review/BALÁZSNAK - Supplementary Fileok/Supplementary File Final.pdf"
+)
+```
+
+
+
+
+
+
+# ARCHIVE
+
+## Fig 1 arch
+
+```{r, eval=F}
+
+Fig1 <- cowplot::plot_grid(
+  
+  cowplot::plot_grid(Fig_1A, Fig_1B, Fig_1D, Fig_1E, nrow = 2, labels = c('a', 'b', 'd', 'e')), 
+  
+  Fig_1C, nrow = 1, labels = c(NULL, 'c'), rel_widths = c(1, 2)
+  
+)
+
+
+ggsave('Final Figures/Fig1.wEwoF.png', Fig1, height=18, width = 50, limitsize = FALSE, bg = 'white')
+
+
+Fig1 <- cowplot::plot_grid(
+  
+  cowplot::plot_grid(Fig_1A, Fig_1B, Fig_1D, Fig_1E, Fig_1F, nrow = 1, labels = c('a', 'b', 'd', 'e', 'f'), rel_widths = c(1.5, 1, 1, 1.5, 2.5)), 
+  
+  Fig_1C, nrow = 2, labels = c(NULL, 'c'), rel_heights = c(1, 3)
+  
+)
+
+
+ggsave('Final Figures/Fig1.wEwF.png', Fig1, height=24, width = 40, limitsize = FALSE, bg = 'white')
+
+
+Fig1 <- cowplot::plot_grid(
+  
+  cowplot::plot_grid(Fig_1A, Fig_1B, Fig_1D, Fig_1F, nrow = 1, labels = c('a', 'b', 'd', 'f')), 
+  
+  Fig_1C, nrow = 2, labels = c(NULL, 'c'), rel_widths = c(1, 2)
+  
+)
+
+
+ggsave('Final Figures/Fig1.woEwF.png', Fig1, height=18, width = 50, limitsize = FALSE, bg = 'white')
+```
+
+
+
+
+
+# Supp Figure
+
+## Supp Figure S1 from Fig 1E
+
+```{r}
+
+SuppFig_1A <- read_rds( 'Final Figures/SuppFig1_A.rds' )
+
+
+SuppFig_1A
+```
+
+
