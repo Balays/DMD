@@ -1,11 +1,10 @@
 ﻿# DMD final article companion repository
 
-This repository is a curated subset of the larger DMD analysis workspace. It contains only files connected to the final article version located in the source project under `article/Dóra Review/Final`, plus the finalized supplementary package and the analysis scripts/processed objects used to generate or validate the final figures and tables.
+This repository is a curated subset of the larger DMD analysis workspace. It contains only files connected to the submitted article version, plus the finalized supplementary package and the analysis scripts/processed objects used to generate or validate the final figures and tables.
 
 ## Main contents
 
-- `article/Dóra Review/Final/`: final manuscript-with-figures DOCX and final figure PNGs.
-- `article/Dóra Review/BALÁZSNAK - Supplementary Fileok/`: finalized supplementary results, legends, tables, data files, and combined supplementary PDF.
+- `article/Dóra Review/Figures/`: final figure PNGs and finalized combined supplementary PDF.
 - `Final Figures/`: final composed figure panels and selected plot objects used by `_Final Figuers.new.Rmd`.
 - `DMD_WGS_kraken2_standard/`: selected processed WGS taxonomic, PERMANOVA, MaAsLin2, and host-effect outputs used in the final article.
 - `DMD_16S_lenfilt.vs.WGS_kraken2_standard.mean/`: selected processed cross-platform comparison objects used for final figure assembly.
